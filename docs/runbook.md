@@ -257,9 +257,18 @@ Argo CD syncs it through `platform/monitoring/application.yaml`.
 | Series budget | Only the metric families the dashboard uses are kept; cAdvisor's host cgroups and `id`/`name`/`image` labels are dropped |
 | Dashboard | `platform/monitoring/dashboards/k3s.json`: datasource variables, so it imports into any Grafana |
 
-Unverified until the first run: that pods reach the backends' address (step 2 checks this before anything else),
-and that the kubelet's serving certificate validates against the ServiceAccount CA (k3s source says both come
-from its server CA; step 4 shows an `x509` error if not).
+Run and verified 2026-12-15 (steps 1–4 and the step 5 queries): Synced/Healthy about 2 min after the apply, no warnings
+in Alloy's log, 212 series (84 cAdvisor, 128 kube-state-metrics) and log streams for every namespace. Alloy used
+68 MiB and kube-state-metrics 16 MiB; the node's available memory dropped by about 130 MiB.
+
+Notes from the run:
+- Pods reached the backends on the node's VPN address, which Docker publishes; the curl check returned 200 from the
+  metrics backend.
+- The kubelet's serving certificate validated against the ServiceAccount `ca.crt`: no `insecure_skip_verify`.
+- Loki's `/ready` returned 503 once in step 2, then 200 a minute later with its query API answering. A transient
+  not-ready state, not a network problem: an HTTP status means the connection worked (`000` would not).
+- Loki adds `service_name` (from the container) and `detected_level` on its own; Alloy only sends `cluster`,
+  `namespace`, `pod`, `container`.
 
 Sources: Alloy `v1.22.1` component reference (`discovery.kubernetes`, `prometheus.scrape`, `loki.source.kubernetes`,
 `loki.write`), kube-state-metrics `v2.21.0` `examples/standard`, Kubernetes docs `kubelet-authn-authz`, k3s source at
