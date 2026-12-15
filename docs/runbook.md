@@ -10,7 +10,13 @@ exact command, and how it was verified. Hostnames and addresses are placeholders
 
 ## Cluster install
 
-**k3s v1.37.3+k3s1, single node.** Prepared 2026-12-15, not run yet.
+**k3s v1.37.3+k3s1, single node.** Run and verified 2026-12-15: every check below passed, and the services
+already on the node stayed healthy. The node's available memory dropped by about 650 MiB with only the add-ons running.
+
+Notes from the run:
+- If the node already has Docker, the installer skips the `ctr` symlink because Docker's containerd ships one.
+  Plain `ctr` then talks to Docker's containerd; use `sudo k3s ctr` for the cluster's images.
+- This version also installs the Gateway API CRDs (`helm-install-gateway-api-crd` Job) alongside Traefik.
 
 Design: nothing new listens on `0.0.0.0`. The API (6443) is reachable from the LAN only, through ufw. Every
 NodePort is loopback-only, so ingress traffic reaches Traefik only through a tunnel running on the node itself.
@@ -34,7 +40,7 @@ Sources: k3s source at tag `v1.37.3+k3s1`, the k3s-io/docs repo (commit `7acbb09
 ```sh
 sudo ss -tlnp > ~/k3s-ss-tcp-before.txt
 sudo ss -ulnp > ~/k3s-ss-udp-before.txt
-docker ps --format '{{.Names}}\t{{.Status}}' > ~/k3s-docker-before.txt
+sudo docker ps --format '{{.Names}}\t{{.Status}}' > ~/k3s-docker-before.txt
 ```
 
 ### 1. Firewall (node)
@@ -98,7 +104,11 @@ INSTALL_K3S_VERSION='v1.37.3+k3s1' sh /tmp/k3s-install.sh
 
 ### 4. Verify on the node
 
+The add-ons install through Helm Jobs after the node is Ready. Wait for Traefik first, or the Traefik checks
+below race it (`NotFound`, curl `000`). If `deploy/traefik` doesn't exist yet, retry after ~30 s.
+
 ```sh
+sudo k3s kubectl -n kube-system rollout status deploy/traefik --timeout=300s
 sudo k3s kubectl get nodes -o wide                  # Ready, INTERNAL-IP = <node-ip>
 sudo k3s kubectl get pods -A                        # Running/Completed; no svclb-* pods
 sudo k3s kubectl -n kube-system get svc traefik     # NodePort, 80:30080
@@ -106,7 +116,7 @@ sudo ss -tlnp | diff ~/k3s-ss-tcp-before.txt -      # new: 6443/10250 on <node-i
 sudo ss -ulnp | diff ~/k3s-ss-udp-before.txt -      # nothing on 8472
 ip link show flannel.1                              # "does not exist"
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:30080   # 404 from Traefik
-docker ps --format '{{.Names}}\t{{.Status}}' | diff ~/k3s-docker-before.txt -   # only uptime changes
+sudo docker ps --format '{{.Names}}\t{{.Status}}' | diff ~/k3s-docker-before.txt -   # only uptime changes
 ```
 
 Then check each existing service on the node through its own health endpoint.
@@ -119,7 +129,7 @@ serving certificate's SANs, so the file works from the LAN as is. It holds the c
 
 ```sh
 ssh -t <node> 'sudo install -m 600 -o "$USER" /etc/rancher/k3s/k3s.yaml ~/k3s-homelab.yaml'
-scp <node>:k3s-homelab.yaml ~/.kube/k3s-homelab.yaml && ssh <node> rm ~/k3s-homelab.yaml
+scp <node>:k3s-homelab.yaml ~/.kube/k3s-homelab.yaml && ssh <node> rm k3s-homelab.yaml   # relative path: an unquoted ~ expands locally
 chmod 600 ~/.kube/k3s-homelab.yaml
 export KUBECONFIG=~/.kube/k3s-homelab.yaml          # or merge it into ~/.kube/config
 kubectl config get-contexts                          # k3s-homelab
