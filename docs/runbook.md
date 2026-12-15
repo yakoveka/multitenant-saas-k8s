@@ -161,6 +161,18 @@ cluster) and adds a Traefik Ingress for the UI on a placeholder host. An overlay
 the browser path is: hostname → access proxy → tunnel on the node → `http://127.0.0.1:30080` → Traefik (routes on
 the Host header) → `argocd-server:80`. The `argocd` CLI over gRPC isn't routed; use the UI or `kubectl`.
 
+Run and verified 2026-12-15: every check below passed. The node's available memory dropped by about 680 MiB
+(Argo CD's 7 pods plus whoami), and self-heal restored a scaled-to-zero Deployment in 11 s.
+
+Notes from the run:
+- The tunnel passed the original Host header through unchanged, so Traefik's Host routing worked without overrides.
+- `install.yaml` ships NetworkPolicies for every Argo CD component; k3s enforces them.
+- The first sync showed `Unknown` with a ComparisonError (`lookup github.com … server misbehaving`, a SERVFAIL from
+  CoreDNS). Argo CD retried about two minutes later and synced. Read `.status.conditions` before changing anything:
+  `kubectl -n argocd get application <name> -o jsonpath='{.status.conditions}'`.
+- The `kubectl` lines run on the workstation. On the node, plain `kubectl` is k3s's and can't read the root-only
+  kubeconfig; use `sudo k3s kubectl` there.
+
 Sources: Argo CD `v3.6.6` docs (`getting_started.md`, `operator-manual/installation.md`, `operator-manual/ingress.md`).
 
 ### 1. Install (workstation)
