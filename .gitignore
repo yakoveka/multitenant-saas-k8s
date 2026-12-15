@@ -1,0 +1,15 @@
+# Local agent context (names private things; never published)
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Cluster access and decrypted secrets
+kubeconfig*
+*.kubeconfig
+*.dec.yaml
+*.agekey
+
+# Helm
+chart/charts/
+*.tgz
+
+.DS_Store
