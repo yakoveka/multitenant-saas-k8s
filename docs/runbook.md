@@ -152,3 +152,79 @@ nc -vz -G 3 <node-ip> 80        # refused or timeout (no servicelb)
 sudo systemctl restart docker     # k3s-killall rewrites the iptables ruleset; let Docker re-assert its rules
 sudo ufw status numbered          # then `sudo ufw delete <n>` for the three k3s rules
 ```
+
+## Argo CD
+
+**Argo CD v3.6.6, non-HA `install.yaml`.** Its images (`argocd`, `dex`, `redis`) all publish `linux/arm64`.
+`platform/argocd/` pins the manifest to the release tag, sets `server.insecure: "true"` (TLS ends in front of the
+cluster) and adds a Traefik Ingress for the UI on a placeholder host. An overlay patches in the real hostname, and
+the browser path is: hostname → access proxy → tunnel on the node → `http://127.0.0.1:30080` → Traefik (routes on
+the Host header) → `argocd-server:80`. The `argocd` CLI over gRPC isn't routed; use the UI or `kubectl`.
+
+Sources: Argo CD `v3.6.6` docs (`getting_started.md`, `operator-manual/installation.md`, `operator-manual/ingress.md`).
+
+### 1. Install (workstation)
+
+Server-side apply is required: the ApplicationSet CRD exceeds client-side apply's 262 KB annotation limit.
+
+```sh
+free -m                                               # on the node: baseline "available"
+kubectl get ingressclass                              # traefik (default)
+kubectl apply --server-side --force-conflicts -k <overlay>/platform/argocd
+kubectl -n argocd wait --for=condition=Available deploy --all --timeout=300s
+kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=300s
+kubectl -n argocd get cm argocd-cmd-params-cm -o jsonpath='{.data.server\.insecure}{"\n"}'   # true
+kubectl -n argocd get pods                            # all Running
+```
+
+### 2. Check the route (node)
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: <argocd-host>' http://127.0.0.1:30080/   # 200, not 404 or a 3xx
+```
+
+A 3xx redirect to HTTPS means `argocd-server` started without `server.insecure`: `kubectl -n argocd rollout restart deploy/argocd-server`.
+
+### 3. Publish the hostname
+
+Put the hostname behind the access proxy first, then point the tunnel at `http://127.0.0.1:30080` (IPv4: the
+NodePort listens on `127.0.0.1` only), then create the DNS record. The tunnel must pass the Host header through
+unchanged, or Traefik answers 404.
+
+```sh
+curl -sI https://<argocd-host> | head -3   # 302 to the access proxy's login page
+```
+
+### 4. First login (workstation)
+
+```sh
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
+```
+
+Log in as `admin`, change the password (User Info → Update Password), then delete the initial secret as the docs
+advise. Argo CD re-creates it only on demand.
+
+```sh
+kubectl -n argocd delete secret argocd-initial-admin-secret
+```
+
+### 5. Smoke-test Application (workstation)
+
+`platform/hello/` is a pinned `traefik/whoami` Deployment that Argo CD syncs from this repo's `main` with
+automated sync, prune and self-heal.
+
+```sh
+kubectl apply -f platform/hello/application.yaml
+kubectl -n argocd get applications                    # hello  Synced  Healthy
+kubectl -n hello get pods                             # whoami 1/1 Running
+kubectl -n hello scale deploy/whoami --replicas=0     # drift: self-heal puts it back to 1
+kubectl -n hello get deploy whoami -w                 # back to 1/1 once Argo CD sees the drift
+free -m                                               # on the node: compare with the baseline
+```
+
+### Rollback
+
+```sh
+kubectl delete -f platform/hello/application.yaml && kubectl delete namespace hello
+kubectl delete -k <overlay>/platform/argocd           # also removes the Argo CD CRDs and every Application
+```

@@ -1,0 +1,20 @@
+# A smoke-test Application: Argo CD syncs platform/hello/app from this repo. Applied once by hand:
+#   kubectl apply -f platform/hello/application.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: hello
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/yakoveka/multitenant-saas-k8s.git
+    targetRevision: main
+    path: platform/hello/app
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: hello
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true

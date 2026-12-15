@@ -1,0 +1,22 @@
+# Argo CD, non-HA, pinned to a release tag. Apply with server-side apply: the ApplicationSet CRD is larger than
+# client-side apply's 262 KB annotation limit (Argo CD v3.6.6 getting_started.md).
+#   kubectl apply --server-side --force-conflicts -k <overlay or this dir>
+# The Ingress host is a placeholder; an overlay patches it to the real hostname.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: argocd
+resources:
+  - namespace.yaml
+  - https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.6/manifests/install.yaml
+  - ingress.yaml
+
+patches:
+  # TLS ends in front of the cluster, so argocd-server serves plain HTTP (docs: operator-manual/ingress.md).
+  - patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argocd-cmd-params-cm
+      data:
+        server.insecure: "true"
