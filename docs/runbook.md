@@ -240,3 +240,85 @@ free -m                                               # on the node: compare wit
 kubectl delete -f platform/hello/application.yaml && kubectl delete namespace hello
 kubectl delete -k <overlay>/platform/argocd           # also removes the Argo CD CRDs and every Application
 ```
+
+## Monitoring
+
+**Alloy v1.22.1 and kube-state-metrics v2.21.0**, both pinned by digest, both with `linux/arm64` images.
+`platform/monitoring/app/` sends cluster metrics and pod logs to a VictoriaMetrics (or any Prometheus remote-write
+endpoint) and a Loki that already run outside the cluster. Every series and stream carries `cluster="k3s"`.
+Argo CD syncs it through `platform/monitoring/application.yaml`.
+
+| Piece | How |
+|---|---|
+| Container CPU, memory, network | cAdvisor on each kubelet, `https://<node-ip>:10250/metrics/cadvisor`, with Alloy's ServiceAccount token. RBAC: `nodes/metrics` only (the kubelet uses Webhook authorization in k3s; `nodes/proxy` would also allow exec) |
+| Pod state, restarts, requests/limits | kube-state-metrics upstream `examples/standard`, moved into `monitoring` |
+| Pod logs | `loki.source.kubernetes`: tails through the API, so no hostPath, no root, one replica for the whole cluster |
+| Backends | Alloy writes to `victoriametrics.monitoring.svc:8428` and `loki.monitoring.svc:3100`: selectorless Services with a hand-written EndpointSlice (`platform/monitoring/endpoints.example.yaml`), so the real address lives in the overlay |
+| Series budget | Only the metric families the dashboard uses are kept; cAdvisor's host cgroups and `id`/`name`/`image` labels are dropped |
+| Dashboard | `platform/monitoring/dashboards/k3s.json`: datasource variables, so it imports into any Grafana |
+
+Unverified until the first run: that pods reach the backends' address (step 2 checks this before anything else),
+and that the kubelet's serving certificate validates against the ServiceAccount CA (k3s source says both come
+from its server CA; step 4 shows an `x509` error if not).
+
+Sources: Alloy `v1.22.1` component reference (`discovery.kubernetes`, `prometheus.scrape`, `loki.source.kubernetes`,
+`loki.write`), kube-state-metrics `v2.21.0` `examples/standard`, Kubernetes docs `kubelet-authn-authz`, k3s source at
+`v1.37.3+k3s1` (`pkg/daemons/agent/agent.go`, `pkg/daemons/control/server.go`).
+
+### 1. Backend Services (workstation)
+
+```sh
+free -m                                               # on the node: baseline "available"
+kubectl create namespace monitoring
+kubectl apply -f <overlay>/platform/monitoring/endpoints.yaml    # your copy of endpoints.example.yaml
+kubectl -n monitoring get svc,endpointslices
+```
+
+### 2. Check pods reach the backends (workstation)
+
+```sh
+kubectl -n monitoring run nettest --rm -i --restart=Never \
+  --image=curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c -- \
+  sh -c 'curl -s -m 5 -o /dev/null -w "vm %{http_code}\n" http://victoriametrics:8428/health;
+         curl -s -m 5 -o /dev/null -w "loki %{http_code}\n" http://loki:3100/ready'
+```
+
+Both must print 200. A `000` means the pod can't reach the address: check the backend listens on it and that
+the node's firewall lets the pod CIDR in. Don't go on until this passes.
+
+### 3. Application (workstation)
+
+```sh
+kubectl apply -f platform/monitoring/application.yaml
+kubectl -n argocd get applications                    # monitoring  Synced  Healthy
+kubectl -n monitoring get pods                        # alloy, kube-state-metrics 1/1 Running
+```
+
+### 4. Check Alloy (workstation)
+
+```sh
+kubectl -n monitoring logs deploy/alloy | grep -iE 'level=(warn|error)' | head   # nothing about x509, 401/403 or remote write
+kubectl -n monitoring port-forward deploy/alloy 12345   # http://localhost:12345: every component healthy
+```
+
+An `x509: certificate signed by unknown authority` on the `cadvisor` scrape means the kubelet's certificate doesn't
+chain to the ServiceAccount CA. Then set `insecure_skip_verify = true` in its `tls_config` (with a comment why) and
+push.
+
+### 5. Data and dashboard
+
+In Grafana Explore:
+- metrics: `count({cluster="k3s"})` > 0, and `sum by (namespace) (container_memory_working_set_bytes{cluster="k3s", container!=""})`
+  lists every namespace;
+- logs: `{cluster="k3s", namespace="argocd"}` returns lines.
+
+Provision `platform/monitoring/dashboards/k3s.json` the way your Grafana loads dashboards, open it, and pick the
+metrics and logs datasources at the top. Then on the node: `free -m` against the baseline.
+
+### Rollback
+
+```sh
+kubectl delete -f platform/monitoring/application.yaml     # no resources finalizer: a non-cascade delete, resources stay
+kubectl delete namespace monitoring
+kubectl delete clusterrole,clusterrolebinding alloy kube-state-metrics
+```

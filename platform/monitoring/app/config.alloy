@@ -1,0 +1,145 @@
+// Cluster metrics → remote write, pod logs → Loki. Every series and stream carries cluster="k3s".
+// `victoriametrics` and `loki` are selectorless Services in this namespace (../../endpoints.example.yaml).
+
+// ---------- Metrics ----------
+
+prometheus.remote_write "default" {
+  external_labels = { cluster = "k3s" }
+
+  endpoint {
+    url = "http://victoriametrics.monitoring.svc:8428/api/v1/write"
+  }
+}
+
+// cAdvisor through each node's kubelet (port 10250, address from the Node object). The token needs nodes/metrics.
+// k3s signs kubelet serving certs from the same server CA as the service-account ca.crt.
+discovery.kubernetes "nodes" {
+  role = "node"
+}
+
+discovery.relabel "cadvisor" {
+  targets = discovery.kubernetes.nodes.targets
+
+  rule {
+    source_labels = ["__meta_kubernetes_node_name"]
+    target_label  = "node"
+  }
+}
+
+prometheus.scrape "cadvisor" {
+  targets           = discovery.relabel.cadvisor.output
+  job_name          = "cadvisor"
+  scheme            = "https"
+  metrics_path      = "/metrics/cadvisor"
+  scrape_interval   = "30s"
+  bearer_token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+  forward_to        = [prometheus.relabel.cadvisor.receiver]
+
+  tls_config {
+    ca_file = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+  }
+}
+
+// Containers only (no host cgroups: node metrics come from elsewhere), the families the dashboard uses, and no
+// per-cgroup id/name/image labels.
+prometheus.relabel "cadvisor" {
+  forward_to = [prometheus.remote_write.default.receiver]
+
+  rule {
+    source_labels = ["namespace"]
+    regex         = ""
+    action        = "drop"
+  }
+
+  rule {
+    source_labels = ["__name__"]
+    regex         = "container_cpu_usage_seconds_total|container_memory_working_set_bytes|container_network_(receive|transmit)_bytes_total"
+    action        = "keep"
+  }
+
+  rule {
+    regex  = "id|name|image"
+    action = "labeldrop"
+  }
+}
+
+discovery.kubernetes "kube_state_metrics" {
+  role = "endpointslice"
+
+  namespaces {
+    own_namespace = true
+  }
+}
+
+discovery.relabel "kube_state_metrics" {
+  targets = discovery.kubernetes.kube_state_metrics.targets
+
+  rule {
+    source_labels = ["__meta_kubernetes_service_name", "__meta_kubernetes_endpointslice_port_name"]
+    regex         = "kube-state-metrics;http-metrics"
+    action        = "keep"
+  }
+}
+
+prometheus.scrape "kube_state_metrics" {
+  targets         = discovery.relabel.kube_state_metrics.output
+  job_name        = "kube-state-metrics"
+  scrape_interval = "30s"
+  forward_to      = [prometheus.relabel.kube_state_metrics.receiver]
+}
+
+prometheus.relabel "kube_state_metrics" {
+  forward_to = [prometheus.remote_write.default.receiver]
+
+  rule {
+    source_labels = ["__name__"]
+    regex         = "kube_pod_container_status_restarts_total|kube_pod_status_ready|kube_pod_container_resource_(requests|limits)|kube_deployment_(spec_replicas|status_replicas_available)|kube_node_status_allocatable"
+    action        = "keep"
+  }
+}
+
+// ---------- Logs ----------
+
+loki.write "default" {
+  external_labels = { cluster = "k3s" }
+
+  endpoint {
+    url = "http://loki.monitoring.svc:3100/loki/api/v1/push"
+  }
+}
+
+discovery.kubernetes "pods" {
+  role = "pod"
+}
+
+discovery.relabel "pod_logs" {
+  targets = discovery.kubernetes.pods.targets
+
+  // Pods that have no running containers to tail.
+  rule {
+    source_labels = ["__meta_kubernetes_pod_phase"]
+    regex         = "Pending|Succeeded|Failed"
+    action        = "drop"
+  }
+
+  rule {
+    source_labels = ["__meta_kubernetes_namespace"]
+    target_label  = "namespace"
+  }
+
+  rule {
+    source_labels = ["__meta_kubernetes_pod_name"]
+    target_label  = "pod"
+  }
+
+  rule {
+    source_labels = ["__meta_kubernetes_pod_container_name"]
+    target_label  = "container"
+  }
+}
+
+// Tails through the Kubernetes API: no hostPath, no root. Needs pods/log.
+loki.source.kubernetes "pods" {
+  targets    = discovery.relabel.pod_logs.output
+  forward_to = [loki.write.default.receiver]
+}

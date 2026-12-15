@@ -1,0 +1,180 @@
+{
+  "uid": "k3s",
+  "title": "k3s",
+  "description": "Per-namespace CPU, memory and network, limits, restarts and pod logs. Data from platform/monitoring (cluster=\"k3s\").",
+  "tags": ["k3s", "kubernetes"],
+  "schemaVersion": 42,
+  "editable": true,
+  "graphTooltip": 1,
+  "time": { "from": "now-6h", "to": "now" },
+  "refresh": "1m",
+  "templating": {
+    "list": [
+      {
+        "name": "metrics",
+        "label": "Metrics",
+        "type": "datasource",
+        "query": "prometheus"
+      },
+      {
+        "name": "logs",
+        "label": "Logs",
+        "type": "datasource",
+        "query": "loki"
+      },
+      {
+        "name": "namespace",
+        "label": "Namespace",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "${metrics}" },
+        "query": { "query": "label_values(container_memory_working_set_bytes{cluster=\"k3s\"}, namespace)", "refId": "ns" },
+        "definition": "label_values(container_memory_working_set_bytes{cluster=\"k3s\"}, namespace)",
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "CPU by namespace (cores)",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${metrics}" },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 2, "custom": { "fillOpacity": 10, "stacking": { "mode": "normal" } } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["mean", "max"] }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (namespace) (rate(container_cpu_usage_seconds_total{cluster=\"k3s\", container!=\"\", namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "{{namespace}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Memory by namespace (working set)",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${metrics}" },
+      "fieldConfig": { "defaults": { "unit": "bytes", "custom": { "fillOpacity": 10, "stacking": { "mode": "normal" } } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "max"] }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (namespace) (container_memory_working_set_bytes{cluster=\"k3s\", container!=\"\", namespace=~\"$namespace\"})",
+          "legendFormat": "{{namespace}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "table",
+      "title": "Pods: memory vs limit, restarts (1h)",
+      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 9 },
+      "datasource": { "type": "prometheus", "uid": "${metrics}" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "Value #MEM" }, "properties": [ { "id": "displayName", "value": "Memory" }, { "id": "unit", "value": "bytes" } ] },
+          { "matcher": { "id": "byName", "options": "Value #LIM" }, "properties": [ { "id": "displayName", "value": "Limit" }, { "id": "unit", "value": "bytes" } ] },
+          {
+            "matcher": { "id": "byName", "options": "Value #PCT" },
+            "properties": [
+              { "id": "displayName", "value": "% of limit" },
+              { "id": "unit", "value": "percentunit" },
+              { "id": "custom.cellOptions", "value": { "type": "color-background" } },
+              { "id": "thresholds", "value": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 0.8 }, { "color": "red", "value": 0.9 } ] } }
+            ]
+          },
+          { "matcher": { "id": "byName", "options": "Value #RST" }, "properties": [ { "id": "displayName", "value": "Restarts 1h" }, { "id": "decimals", "value": 0 } ] }
+        ]
+      },
+      "options": { "showHeader": true, "sortBy": [ { "displayName": "% of limit", "desc": true } ] },
+      "transformations": [
+        { "id": "merge", "options": {} },
+        { "id": "organize", "options": { "excludeByName": { "Time": true }, "indexByName": { "namespace": 0, "pod": 1 } } }
+      ],
+      "targets": [
+        {
+          "refId": "MEM",
+          "instant": true,
+          "format": "table",
+          "expr": "sum by (namespace, pod) (container_memory_working_set_bytes{cluster=\"k3s\", container!=\"\", namespace=~\"$namespace\"})"
+        },
+        {
+          "refId": "LIM",
+          "instant": true,
+          "format": "table",
+          "expr": "sum by (namespace, pod) (kube_pod_container_resource_limits{cluster=\"k3s\", resource=\"memory\", namespace=~\"$namespace\"})"
+        },
+        {
+          "refId": "PCT",
+          "instant": true,
+          "format": "table",
+          "expr": "sum by (namespace, pod) (container_memory_working_set_bytes{cluster=\"k3s\", container!=\"\", namespace=~\"$namespace\"}) / sum by (namespace, pod) (kube_pod_container_resource_limits{cluster=\"k3s\", resource=\"memory\", namespace=~\"$namespace\"})"
+        },
+        {
+          "refId": "RST",
+          "instant": true,
+          "format": "table",
+          "expr": "sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total{cluster=\"k3s\", namespace=~\"$namespace\"}[1h]))"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Pods not Ready",
+      "gridPos": { "x": 12, "y": 8, "w": 4, "h": 9 },
+      "datasource": { "type": "prometheus", "uid": "${metrics}" },
+      "fieldConfig": { "defaults": { "unit": "none", "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] } }, "overrides": [] },
+      "options": { "colorMode": "background", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(kube_pod_status_ready{cluster=\"k3s\", condition=\"false\", namespace=~\"$namespace\"}) or vector(0)"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Network by namespace (rx +, tx −)",
+      "gridPos": { "x": 16, "y": 8, "w": 8, "h": 9 },
+      "datasource": { "type": "prometheus", "uid": "${metrics}" },
+      "fieldConfig": { "defaults": { "unit": "Bps", "custom": { "fillOpacity": 10 } }, "overrides": [] },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "desc" } },
+      "targets": [
+        {
+          "refId": "RX",
+          "expr": "sum by (namespace) (rate(container_network_receive_bytes_total{cluster=\"k3s\", namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "{{namespace}} rx"
+        },
+        {
+          "refId": "TX",
+          "expr": "-sum by (namespace) (rate(container_network_transmit_bytes_total{cluster=\"k3s\", namespace=~\"$namespace\"}[$__rate_interval]))",
+          "legendFormat": "{{namespace}} tx"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "logs",
+      "title": "Pod logs",
+      "gridPos": { "x": 0, "y": 17, "w": 24, "h": 14 },
+      "datasource": { "type": "loki", "uid": "${logs}" },
+      "options": { "showTime": true, "wrapLogMessage": true, "sortOrder": "Descending", "enableLogDetails": true },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{cluster=\"k3s\", namespace=~\"$namespace\"}"
+        }
+      ]
+    }
+  ]
+}

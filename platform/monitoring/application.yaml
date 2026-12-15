@@ -1,0 +1,20 @@
+# Argo CD syncs platform/monitoring/app from this repo. Applied once by hand, after the backend Services exist:
+#   kubectl apply -f platform/monitoring/application.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/yakoveka/multitenant-saas-k8s.git
+    targetRevision: main
+    path: platform/monitoring/app
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
