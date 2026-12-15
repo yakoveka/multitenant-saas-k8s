@@ -93,7 +93,7 @@ prometheus.relabel "kube_state_metrics" {
 
   rule {
     source_labels = ["__name__"]
-    regex         = "kube_pod_container_status_restarts_total|kube_pod_status_ready|kube_pod_container_resource_(requests|limits)|kube_deployment_(spec_replicas|status_replicas_available)|kube_node_status_allocatable"
+    regex         = "kube_pod_container_status_restarts_total|kube_pod_status_(ready|phase)|kube_pod_container_resource_(requests|limits)|kube_deployment_(spec_replicas|status_replicas_available)|kube_node_status_allocatable"
     action        = "keep"
   }
 }

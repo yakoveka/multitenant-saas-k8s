@@ -130,6 +130,7 @@
       "id": 4,
       "type": "stat",
       "title": "Pods not Ready",
+      "description": "Completed Job pods (phase Succeeded) are never Ready, so they're left out.",
       "gridPos": { "x": 12, "y": 8, "w": 4, "h": 9 },
       "datasource": { "type": "prometheus", "uid": "${metrics}" },
       "fieldConfig": { "defaults": { "unit": "none", "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] } }, "overrides": [] },
@@ -137,7 +138,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(kube_pod_status_ready{cluster=\"k3s\", condition=\"false\", namespace=~\"$namespace\"}) or vector(0)"
+          "expr": "sum(kube_pod_status_ready{cluster=\"k3s\", condition=\"false\", namespace=~\"$namespace\"} * on (namespace, pod) group_left () sum by (namespace, pod) (kube_pod_status_phase{cluster=\"k3s\", phase!=\"Succeeded\"})) or vector(0)"
         }
       ]
     },
