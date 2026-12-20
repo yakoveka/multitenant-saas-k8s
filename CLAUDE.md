@@ -14,6 +14,8 @@ plan and task board live, the private overlay repo) is in the gitignored `CLAUDE
   flags or behaviour come from the docs for the pinned version, never from memory; say "unverified" otherwise.
 - **The cluster host is a shared homelab box.** Commands that change it are run by the maintainer; an agent
   prepares them (in `docs/runbook.md`) and asks before any read-only remote command.
+- **KUBECONFIG first.** Start every `kubectl` or `kubeseal` block handed to the maintainer with
+  `export KUBECONFIG=~/.kube/k3s-homelab.yaml`. Without it, `kubectl` falls back to `localhost:8080`.
 - **Homelab/staging wording.** Docs never imply this is how a production system runs.
 
 ## Commands

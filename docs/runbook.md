@@ -2,6 +2,8 @@
 
 Commands that change the cluster host, in the order they were run. Each entry: date, pinned version, the
 exact command, and how it was verified. Hostnames and addresses are placeholders (`<node>`, `<lan-cidr>`).
+Every workstation block that calls `kubectl` or `kubeseal` starts with `export KUBECONFIG=...`, so each block
+works when pasted into a new shell. Without it, `kubectl` falls back to `localhost:8080`.
 
 ## Prerequisites (workstation)
 
@@ -180,6 +182,7 @@ Sources: Argo CD `v3.6.6` docs (`getting_started.md`, `operator-manual/installat
 Server-side apply is required: the ApplicationSet CRD exceeds client-side apply's 262 KB annotation limit.
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 free -m                                               # on the node: baseline "available"
 kubectl get ingressclass                              # traefik (default)
 kubectl apply --server-side --force-conflicts -k <overlay>/platform/argocd
@@ -210,6 +213,7 @@ curl -sI https://<argocd-host> | head -3   # 302 to the access proxy's login pag
 ### 4. First login (workstation)
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
 ```
 
@@ -217,6 +221,7 @@ Log in as `admin`, change the password (User Info → Update Password), then del
 advise. Argo CD re-creates it only on demand.
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 kubectl -n argocd delete secret argocd-initial-admin-secret
 ```
 
@@ -226,6 +231,7 @@ kubectl -n argocd delete secret argocd-initial-admin-secret
 automated sync, prune and self-heal.
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 kubectl apply -f platform/hello/application.yaml
 kubectl -n argocd get applications                    # hello  Synced  Healthy
 kubectl -n hello get pods                             # whoami 1/1 Running
@@ -237,6 +243,7 @@ free -m                                               # on the node: compare wit
 ### Rollback
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 kubectl delete -f platform/hello/application.yaml && kubectl delete namespace hello
 kubectl delete -k <overlay>/platform/argocd           # also removes the Argo CD CRDs and every Application
 ```
@@ -277,6 +284,7 @@ Sources: Alloy `v1.22.1` component reference (`discovery.kubernetes`, `prometheu
 ### 1. Backend Services (workstation)
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 free -m                                               # on the node: baseline "available"
 kubectl create namespace monitoring
 kubectl apply -f <overlay>/platform/monitoring/endpoints.yaml    # your copy of endpoints.example.yaml
@@ -286,6 +294,7 @@ kubectl -n monitoring get svc,endpointslices
 ### 2. Check pods reach the backends (workstation)
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 kubectl -n monitoring run nettest --rm -i --restart=Never \
   --image=curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c -- \
   sh -c 'curl -s -m 5 -o /dev/null -w "vm %{http_code}\n" http://victoriametrics:8428/health;
@@ -298,6 +307,7 @@ the node's firewall lets the pod CIDR in. Don't go on until this passes.
 ### 3. Application (workstation)
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 kubectl apply -f platform/monitoring/application.yaml
 kubectl -n argocd get applications                    # monitoring  Synced  Healthy
 kubectl -n monitoring get pods                        # alloy, kube-state-metrics 1/1 Running
@@ -306,6 +316,7 @@ kubectl -n monitoring get pods                        # alloy, kube-state-metric
 ### 4. Check Alloy (workstation)
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 kubectl -n monitoring logs deploy/alloy | grep -iE 'level=(warn|error)' | head   # nothing about x509, 401/403 or remote write
 kubectl -n monitoring port-forward deploy/alloy 12345   # http://localhost:12345: every component healthy
 ```
@@ -327,6 +338,7 @@ metrics and logs datasources at the top. Then on the node: `free -m` against the
 ### Rollback
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 kubectl delete -f platform/monitoring/application.yaml     # no resources finalizer: a non-cascade delete, resources stay
 kubectl delete namespace monitoring
 kubectl delete clusterrole,clusterrolebinding alloy kube-state-metrics
@@ -348,7 +360,8 @@ by about 195 MiB.
 
 Notes from the run:
 - `kubectl` needs `KUBECONFIG` (Cluster install, step 5) in every new shell. Without it, it falls back to
-  `localhost:8080` and the apply fails with `failed to download openapi … connection refused`.
+  `localhost:8080` and the apply fails with `failed to download openapi … connection refused`. Every workstation
+  block now starts with the export.
 - The backup runs from the private overlay and the seal from this repo. In the wrong directory the redirect fails
   (`no such file or directory`) or `sops` finds no creation rules; either way nothing is written.
 
@@ -361,6 +374,7 @@ Sources: sealed-secrets `v0.41.2` README ("How can I do a backup of my SealedSec
 ### 1. Install (workstation)
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 free -m                                               # on the node: baseline "available"
 kubeseal --version                                    # 0.41.2
 kubectl apply -f platform/sealed-secrets/application.yaml
@@ -376,6 +390,7 @@ The key goes straight from `kubectl` into `sops`; the plaintext never touches di
 directory whose `.sops.yaml` names the age recipient, with `secrets/` under it (the private overlay, not this repo).
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 cd <overlay>
 kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml \
   | sops encrypt --filename-override secrets/sealed-secrets-key.sops.yaml --input-type yaml --output-type yaml /dev/stdin \
@@ -385,6 +400,7 @@ kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-ke
 Check that the backup holds the key the cluster uses: the two fingerprints must match.
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 sops decrypt secrets/sealed-secrets-key.sops.yaml | yq -r '.items[0].data."tls.crt"' | base64 -d \
   | openssl x509 -noout -fingerprint -sha256
 kubeseal --fetch-cert | openssl x509 -noout -fingerprint -sha256
@@ -396,6 +412,7 @@ Restore (README): apply the decrypted List before the controller starts, or appl
 ### Rollback
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 kubectl delete -f platform/sealed-secrets/application.yaml   # non-cascade: resources stay
 kubectl delete -k platform/sealed-secrets/app
 ```
@@ -443,6 +460,7 @@ The password goes from `openssl` through `kubectl` into `kubeseal`; only the sea
 this repo's root.
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 cd <this repo>
 openssl rand -base64 32 | tr -d '\n' \
   | kubectl create secret generic mariadb-root -n platform --from-file=password=/dev/stdin --dry-run=client -o yaml \
@@ -454,6 +472,7 @@ Add `sealedsecret.yaml` to `platform/mariadb/app/kustomization.yaml`, commit and
 ### 2. Application (workstation)
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 free -m                                               # on the node: baseline "available"
 kubectl apply -f platform/mariadb/application.yaml
 kubectl -n argocd get applications                    # mariadb  Synced  Healthy
@@ -469,6 +488,7 @@ and the output comes from its logs: with `kubectl run --rm -i`, the client can e
 the output is lost.
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 IMG='mariadb:10.11.20@sha256:c337adf7a93246ddfda55015e45c8c7a0c7cb04674e4fcde7f8c471dd4f1cf71'
 dbtest() {
   kubectl -n platform run dbtest --restart=Never --image="$IMG" --overrides="{\"spec\":{\"containers\":[{
@@ -487,6 +507,7 @@ The query goes inside JSON, so it can't contain double quotes. Expect `10.11.20-
 ### 4. Data survives a pod delete (workstation)
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 kubectl -n platform get pvc data-mariadb-0 -o jsonpath='{.spec.volumeName}{"\n"}'   # note the PV name
 kubectl -n platform delete pod mariadb-0
 kubectl -n platform rollout status statefulset/mariadb --timeout=300s
@@ -499,12 +520,14 @@ Then on the node: `free -m` against the baseline.
 ### 5. No plaintext in git (workstation)
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 git log -p --all | grep -cF "$(kubectl -n platform get secret mariadb-root -o jsonpath='{.data.password}' | base64 -d)"   # 0
 ```
 
 ### Rollback
 
 ```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
 kubectl delete -f platform/mariadb/application.yaml   # non-cascade: resources stay
 kubectl -n platform delete statefulset mariadb        # the PVC and its data stay
 kubectl delete namespace platform                     # deletes the PVC: the data is gone
