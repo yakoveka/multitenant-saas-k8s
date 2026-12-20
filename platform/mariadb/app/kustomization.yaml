@@ -1,0 +1,10 @@
+# Shared MariaDB in the platform namespace. The root password comes from the SealedSecret mariadb-root, sealed
+# for one cluster's controller; on another cluster, re-seal it (docs/runbook.md, "MariaDB").
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: platform
+resources:
+  - namespace.yaml
+  - service.yaml
+  - statefulset.yaml

@@ -1,0 +1,14 @@
+# Headless: DNS returns the pod IP directly, and gives the StatefulSet pod the stable name
+# mariadb-0.mariadb.platform.svc. Clients use mariadb.platform.svc:3306.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mariadb
+spec:
+  clusterIP: None
+  selector:
+    app: mariadb
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: mysql

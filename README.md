@@ -16,7 +16,7 @@ upstream app; the real application and its configuration live elsewhere, in a pr
 | Path | What |
 |---|---|
 | `chart/` | The tenant Helm chart |
-| `platform/` | Shared services: Argo CD (`argocd/`), a smoke-test Application (`hello/`), metrics and logs (`monitoring/`), later the database |
+| `platform/` | Shared services: Argo CD (`argocd/`), a smoke-test Application (`hello/`), metrics and logs (`monitoring/`), Sealed Secrets (`sealed-secrets/`), the shared MariaDB (`mariadb/`) |
 | `fleet/tenants/` | One file per tenant; the ApplicationSet reads these |
 | `channels/` | Image tags per release channel (canary, stable) |
 | `docs/` | Runbook and design notes |

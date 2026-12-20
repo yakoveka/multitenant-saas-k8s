@@ -1,0 +1,20 @@
+# Argo CD syncs platform/mariadb/app from this repo. Applied once by hand, after the SealedSecret is committed:
+#   kubectl apply -f platform/mariadb/application.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: mariadb
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/yakoveka/multitenant-saas-k8s.git
+    targetRevision: main
+    path: platform/mariadb/app
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: platform
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true

@@ -331,3 +331,155 @@ kubectl delete -f platform/monitoring/application.yaml     # no resources finali
 kubectl delete namespace monitoring
 kubectl delete clusterrole,clusterrolebinding alloy kube-state-metrics
 ```
+
+## Sealed Secrets
+
+**Sealed Secrets v0.41.2**, the upstream `controller.yaml` from the release, with the image pinned by digest
+(`linux/arm64` included). The controller runs in `kube-system`, where `kubeseal` looks by default. Argo CD syncs it
+through `platform/sealed-secrets/application.yaml`. Argo CD v3.6.6 ships a health check for `SealedSecret`.
+
+Key renewal is off (`--key-renew-period=0`). Renewal adds a new key every 30 days, but it never re-encrypts the
+SealedSecrets already in git, and each new key needs a fresh backup or a restore can't open what was sealed after
+the last one. With one key, one backup stays valid. Rotating means re-sealing on purpose.
+
+The private key exists only in the cluster. Lose the cluster without a backup and every secret must be re-created
+and re-sealed. Back it up encrypted, somewhere off the node; this runbook uses SOPS with an age recipient.
+
+Sources: sealed-secrets `v0.41.2` README ("How can I do a backup of my SealedSecrets?", key renewal) and
+`cmd/controller` flags; Argo CD `v3.6.6` `resource_customizations/bitnami.com/SealedSecret`.
+
+### 1. Install (workstation)
+
+```sh
+free -m                                               # on the node: baseline "available"
+kubeseal --version                                    # 0.41.2
+kubectl apply -f platform/sealed-secrets/application.yaml
+kubectl -n argocd get applications                    # sealed-secrets  Synced  Healthy
+kubectl -n kube-system rollout status deploy/sealed-secrets-controller --timeout=300s
+kubectl -n kube-system get secret -l sealedsecrets.bitnami.com/sealed-secrets-key   # exactly one key
+kubectl -n kube-system get deploy sealed-secrets-controller -o jsonpath='{.spec.template.spec.containers[0].args}{"\n"}'   # ["--key-renew-period=0"]
+```
+
+### 2. Back up the key (workstation)
+
+The key goes straight from `kubectl` into `sops`; the plaintext never touches disk or the terminal. Run it from the
+directory whose `.sops.yaml` names the age recipient, with `secrets/` under it.
+
+```sh
+kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml \
+  | sops encrypt --filename-override secrets/sealed-secrets-key.sops.yaml --input-type yaml --output-type yaml /dev/stdin \
+  > secrets/sealed-secrets-key.sops.yaml
+```
+
+Check that the backup holds the key the cluster uses: the two fingerprints must match.
+
+```sh
+sops decrypt secrets/sealed-secrets-key.sops.yaml | yq -r '.items[0].data."tls.crt"' | base64 -d \
+  | openssl x509 -noout -fingerprint -sha256
+kubeseal --fetch-cert | openssl x509 -noout -fingerprint -sha256
+```
+
+Restore (README): apply the decrypted List before the controller starts, or apply it and then
+`kubectl -n kube-system delete pod -l name=sealed-secrets-controller`.
+
+### Rollback
+
+```sh
+kubectl delete -f platform/sealed-secrets/application.yaml   # non-cascade: resources stay
+kubectl delete -k platform/sealed-secrets/app
+```
+
+Deleting the CRD deletes every SealedSecret and, through owner references, the Secrets they made. The key Secret
+is not part of the manifests and stays.
+
+## MariaDB
+
+**MariaDB 10.11.20** (`mariadb:10.11.20`, pinned by digest, `linux/arm64/v8` included) as a one-replica StatefulSet in
+`platform`, for every tenant to share: one database and one user per tenant. Argo CD syncs it through
+`platform/mariadb/application.yaml`.
+
+| Piece | How |
+|---|---|
+| Storage | `volumeClaimTemplates` on k3s's `local-path` class (`WaitForFirstConsumer`, a directory on the node). The PVC is `data-mariadb-0` |
+| Name | Headless Service `mariadb`: `mariadb.platform.svc:3306` resolves to the pod IP |
+| Root password | SealedSecret `mariadb-root` (key `password`), decrypted only by the controller. Sealed for one cluster; on another cluster, re-seal (step 1) |
+| Probes | The image's `healthcheck.sh`: startup and readiness `--connect --innodb_initialized`, liveness `--connect` |
+| Security | uid/gid 999 (the image's `mysql`), read-only rootfs with emptyDirs on `/run/mysqld` and `/tmp`, all capabilities dropped |
+| Resources | request 50m / 256Mi, limit 512Mi; no custom `my.cnf` |
+
+**Data loss:** `local-path` has `reclaimPolicy: Delete`. Deleting the pod or the StatefulSet keeps the data;
+deleting the PVC or the `platform` namespace deletes it. Argo CD doesn't track PVCs made from
+`volumeClaimTemplates`, so a prune doesn't remove them.
+
+Checked on the workstation before the first run: the arm64 image as uid 999 with a read-only rootfs initialises,
+passes `healthcheck.sh --connect --innodb_initialized`, and keeps a row across a restart. It logs an `io_uring` EPERM
+warning (blocked by the container seccomp profile) and carries on.
+
+Sources: `MariaDB/mariadb-docker` at the image's revision `611d3f9` (`10.11/docker-entrypoint.sh`,
+`10.11/healthcheck.sh`), k3s `v1.37.3+k3s1` `manifests/local-storage.yaml`.
+
+### 1. Seal the root password (workstation)
+
+The password goes from `openssl` through `kubectl` into `kubeseal`; only the sealed form reaches disk.
+
+```sh
+openssl rand -base64 32 | tr -d '\n' \
+  | kubectl create secret generic mariadb-root -n platform --from-file=password=/dev/stdin --dry-run=client -o yaml \
+  | kubeseal --format yaml > platform/mariadb/app/sealedsecret.yaml
+```
+
+Add `sealedsecret.yaml` to `platform/mariadb/app/kustomization.yaml`, commit and push.
+
+### 2. Application (workstation)
+
+```sh
+free -m                                               # on the node: baseline "available"
+kubectl apply -f platform/mariadb/application.yaml
+kubectl -n argocd get applications                    # mariadb  Synced  Healthy
+kubectl -n platform get sealedsecret,secret mariadb-root
+kubectl -n platform rollout status statefulset/mariadb --timeout=300s
+kubectl -n platform get pvc                           # data-mariadb-0  Bound  local-path
+```
+
+### 3. Connect from a debug pod (workstation)
+
+The debug pod reads the password from the Secret itself, so it never appears in the terminal.
+
+```sh
+IMG='mariadb:10.11.20@sha256:c337adf7a93246ddfda55015e45c8c7a0c7cb04674e4fcde7f8c471dd4f1cf71'
+dbtest() {
+  kubectl -n platform run dbtest --rm -i --restart=Never --image="$IMG" --overrides="{\"spec\":{\"containers\":[{
+    \"name\":\"dbtest\",\"image\":\"$IMG\",
+    \"env\":[{\"name\":\"MYSQL_PWD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"mariadb-root\",\"key\":\"password\"}}}],
+    \"command\":[\"mariadb\",\"-h\",\"mariadb\",\"-uroot\",\"-e\",\"$1\"]}]}}"
+}
+dbtest "select version(); create database if not exists smoke; create table if not exists smoke.t (v varchar(10)); insert into smoke.t values ('kept'); select * from smoke.t"
+```
+
+The query goes inside JSON, so it can't contain double quotes. Expect `10.11.20-MariaDB-ubu2204` and one `kept` row.
+
+### 4. Data survives a pod delete (workstation)
+
+```sh
+kubectl -n platform get pvc data-mariadb-0 -o jsonpath='{.spec.volumeName}{"\n"}'   # note the PV name
+kubectl -n platform delete pod mariadb-0
+kubectl -n platform rollout status statefulset/mariadb --timeout=300s
+kubectl -n platform get pvc data-mariadb-0 -o jsonpath='{.spec.volumeName}{"\n"}'   # the same PV name
+dbtest "select * from smoke.t; drop database smoke"                                   # still one "kept" row
+```
+
+Then on the node: `free -m` against the baseline.
+
+### 5. No plaintext in git (workstation)
+
+```sh
+git log -p --all | grep -cF "$(kubectl -n platform get secret mariadb-root -o jsonpath='{.data.password}' | base64 -d)"   # 0
+```
+
+### Rollback
+
+```sh
+kubectl delete -f platform/mariadb/application.yaml   # non-cascade: resources stay
+kubectl -n platform delete statefulset mariadb        # the PVC and its data stay
+kubectl delete namespace platform                     # deletes the PVC: the data is gone
+```
