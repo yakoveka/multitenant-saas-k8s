@@ -1,0 +1,20 @@
+# Argo CD syncs platform/sealed-secrets/app from this repo. Applied once by hand:
+#   kubectl apply -f platform/sealed-secrets/application.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: sealed-secrets
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/yakoveka/multitenant-saas-k8s.git
+    targetRevision: main
+    path: platform/sealed-secrets/app
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kube-system
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true

@@ -1,0 +1,31 @@
+# Sealed Secrets controller, pinned to a release. It stays in kube-system, where kubeseal looks by default.
+# Key renewal is off (--key-renew-period=0): renewal never re-encrypts existing SealedSecrets, and one key means
+# one backup that never goes stale. Rotate by re-sealing on purpose. Back up the key (docs/runbook.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - https://github.com/bitnami-labs/sealed-secrets/releases/download/v0.41.2/controller.yaml
+
+images:
+  - name: docker.io/bitnami/sealed-secrets-controller
+    newTag: 0.41.2
+    digest: sha256:e63ec6ec2b12a471bf781081bd370a93ca7b7b3999e5b9243341379aeb801d0b
+
+patches:
+  # Upstream ships empty args and no resources.
+  - target:
+      kind: Deployment
+      name: sealed-secrets-controller
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/args
+        value: ["--key-renew-period=0"]
+      - op: add
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 128Mi
