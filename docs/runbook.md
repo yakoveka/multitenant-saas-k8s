@@ -342,6 +342,16 @@ Key renewal is off (`--key-renew-period=0`). Renewal adds a new key every 30 day
 SealedSecrets already in git, and each new key needs a fresh backup or a restore can't open what was sealed after
 the last one. With one key, one backup stays valid. Rotating means re-sealing on purpose.
 
+Run and verified 2026-12-20: every check below passed. The controller made exactly one key, and the backup's
+certificate fingerprint matched `kubeseal --fetch-cert`. Together with MariaDB, the node's available memory dropped
+by about 195 MiB.
+
+Notes from the run:
+- `kubectl` needs `KUBECONFIG` (Cluster install, step 5) in every new shell. Without it, it falls back to
+  `localhost:8080` and the apply fails with `failed to download openapi … connection refused`.
+- The backup runs from the private overlay and the seal from this repo. In the wrong directory the redirect fails
+  (`no such file or directory`) or `sops` finds no creation rules; either way nothing is written.
+
 The private key exists only in the cluster. Lose the cluster without a backup and every secret must be re-created
 and re-sealed. Back it up encrypted, somewhere off the node; this runbook uses SOPS with an age recipient.
 
@@ -416,6 +426,14 @@ Checked on the workstation before the first run: the arm64 image as uid 999 with
 passes `healthcheck.sh --connect --innodb_initialized`, and keeps a row across a restart. It logs an `io_uring` EPERM
 warning (blocked by the container seccomp profile) and carries on.
 
+Run and verified 2026-12-20: every check below passed. The Secret was decrypted from the SealedSecret within seconds,
+the debug pod connected through the Service, the row and the PV name survived `kubectl delete pod mariadb-0`, and the
+history grep for the live password returned 0.
+
+Notes from the run:
+- The first `dbtest` used `kubectl run --rm -i` and printed nothing: the client finished before `kubectl` attached.
+  Its insert did run (two `kept` rows afterwards). The helper below runs detached and reads the logs instead.
+
 Sources: `MariaDB/mariadb-docker` at the image's revision `611d3f9` (`10.11/docker-entrypoint.sh`,
 `10.11/healthcheck.sh`), k3s `v1.37.3+k3s1` `manifests/local-storage.yaml`.
 
@@ -446,15 +464,20 @@ kubectl -n platform get pvc                           # data-mariadb-0  Bound  l
 
 ### 3. Connect from a debug pod (workstation)
 
-The debug pod reads the password from the Secret itself, so it never appears in the terminal.
+The debug pod reads the password from the Secret itself, so it never appears in the terminal. It runs detached
+and the output comes from its logs: with `kubectl run --rm -i`, the client can exit before `kubectl` attaches, and
+the output is lost.
 
 ```sh
 IMG='mariadb:10.11.20@sha256:c337adf7a93246ddfda55015e45c8c7a0c7cb04674e4fcde7f8c471dd4f1cf71'
 dbtest() {
-  kubectl -n platform run dbtest --rm -i --restart=Never --image="$IMG" --overrides="{\"spec\":{\"containers\":[{
+  kubectl -n platform run dbtest --restart=Never --image="$IMG" --overrides="{\"spec\":{\"containers\":[{
     \"name\":\"dbtest\",\"image\":\"$IMG\",
     \"env\":[{\"name\":\"MYSQL_PWD\",\"valueFrom\":{\"secretKeyRef\":{\"name\":\"mariadb-root\",\"key\":\"password\"}}}],
-    \"command\":[\"mariadb\",\"-h\",\"mariadb\",\"-uroot\",\"-e\",\"$1\"]}]}}"
+    \"command\":[\"mariadb\",\"-h\",\"mariadb\",\"-uroot\",\"-e\",\"$1\"]}]}}" >/dev/null
+  kubectl -n platform wait pod/dbtest --for=jsonpath='{.status.phase}'=Succeeded --timeout=120s >/dev/null
+  kubectl -n platform logs dbtest
+  kubectl -n platform delete pod dbtest >/dev/null
 }
 dbtest "select version(); create database if not exists smoke; create table if not exists smoke.t (v varchar(10)); insert into smoke.t values ('kept'); select * from smoke.t"
 ```
