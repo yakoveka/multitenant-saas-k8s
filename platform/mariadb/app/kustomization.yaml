@@ -7,4 +7,5 @@ namespace: platform
 resources:
   - namespace.yaml
   - service.yaml
+  - sealedsecret.yaml
   - statefulset.yaml

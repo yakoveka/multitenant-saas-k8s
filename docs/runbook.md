@@ -363,9 +363,10 @@ kubectl -n kube-system get deploy sealed-secrets-controller -o jsonpath='{.spec.
 ### 2. Back up the key (workstation)
 
 The key goes straight from `kubectl` into `sops`; the plaintext never touches disk or the terminal. Run it from the
-directory whose `.sops.yaml` names the age recipient, with `secrets/` under it.
+directory whose `.sops.yaml` names the age recipient, with `secrets/` under it (the private overlay, not this repo).
 
 ```sh
+cd <overlay>
 kubectl get secret -n kube-system -l sealedsecrets.bitnami.com/sealed-secrets-key -o yaml \
   | sops encrypt --filename-override secrets/sealed-secrets-key.sops.yaml --input-type yaml --output-type yaml /dev/stdin \
   > secrets/sealed-secrets-key.sops.yaml
@@ -420,9 +421,11 @@ Sources: `MariaDB/mariadb-docker` at the image's revision `611d3f9` (`10.11/dock
 
 ### 1. Seal the root password (workstation)
 
-The password goes from `openssl` through `kubectl` into `kubeseal`; only the sealed form reaches disk.
+The password goes from `openssl` through `kubectl` into `kubeseal`; only the sealed form reaches disk. Run it from
+this repo's root.
 
 ```sh
+cd <this repo>
 openssl rand -base64 32 | tr -d '\n' \
   | kubectl create secret generic mariadb-root -n platform --from-file=password=/dev/stdin --dry-run=client -o yaml \
   | kubeseal --format yaml > platform/mariadb/app/sealedsecret.yaml
