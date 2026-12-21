@@ -1,0 +1,102 @@
+# Demo tenant: stock Drupal on PHP-FPM behind a Caddy sidecar. Values for chart/.
+# Installed by hand for now (docs/runbook.md, "Tenant chart"); the ApplicationSet takes over later.
+app:
+  image: drupal:11.5.1-fpm@sha256:d9715049c442df2fb760f266b10ce90254f9c5627c67e8263f3a9c102cf7a66c
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  # The FPM master runs as root and setuids its workers to www-data, so the container keeps the few caps that
+  # needs instead of running non-root. The Drupal installer writes settings.php, so the root fs stays writable.
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+      add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID"]
+  readinessProbe:
+    tcpSocket:
+      port: app
+    periodSeconds: 10
+  livenessProbe:
+    tcpSocket:
+      port: app
+    periodSeconds: 20
+    failureThreshold: 3
+
+webServer:
+  enabled: true
+  image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+  config:
+    # Caddy's fs root (/srv, the copied webroot) and FPM's (/opt/drupal/web) differ; php_fastcgi's root sets
+    # FPM's SCRIPT_FILENAME base.
+    Caddyfile: |
+      {
+      	admin off
+      	auto_https off
+      	persist_config off
+      }
+
+      :8080 {
+      	respond /healthz 200
+      	root * /srv
+      	encode
+      	php_fastcgi 127.0.0.1:9000 {
+      		root /opt/drupal/web
+      	}
+      	file_server
+      }
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000   # the image has no USER; :8080 needs no privileged port
+    runAsGroup: 1000
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+  # Through Caddy to FPM: Drupal answers. Before install it redirects to the installer, which counts as success.
+  readinessProbe:
+    httpGet:
+      path: /
+      port: http
+    periodSeconds: 10
+    timeoutSeconds: 5
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: http
+    periodSeconds: 20
+  extraVolumeMounts:
+    - name: caddy-data
+      mountPath: /data
+    - name: caddy-config
+      mountPath: /config
+
+webroot:
+  enabled: true
+  copyFrom: /opt/drupal/web
+  webServerMountPath: /srv
+
+persistence:
+  files:
+    size: 1Gi
+    storageClass: local-path
+    mountPath: /opt/drupal/web/sites/default/files
+    webServerMountPath: /srv/sites/default/files
+
+ingress:
+  host: demo.example.com
+
+extraVolumes:
+  - name: caddy-data
+    emptyDir: {}
+  - name: caddy-config
+    emptyDir: {}

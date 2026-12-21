@@ -1,0 +1,73 @@
+# Defaults for one tenant. A tenant file (fleet/tenants/<slug>.yaml) overrides them.
+# One release per namespace: object names are the release name.
+
+# The app container, e.g. PHP-FPM.
+app:
+  image: ""   # required: repository:tag@sha256:digest
+  port: 9000
+  env: []
+  envFrom: []   # e.g. [{secretRef: {name: tenant-env}}]
+  resources: {}
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+  startupProbe: {}
+  readinessProbe: {}
+  livenessProbe: {}
+  extraVolumeMounts: []
+
+# Optional web-server sidecar in front of the app (e.g. Caddy talking FastCGI to 127.0.0.1:<app.port>).
+# When it is off, the Service points straight at app.port.
+webServer:
+  enabled: false
+  image: ""
+  port: 8080
+  # File name -> content. Mounted read-only at configMountPath from a ConfigMap.
+  config: {}
+  configMountPath: /etc/caddy
+  resources: {}
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+  startupProbe: {}
+  readinessProbe: {}
+  livenessProbe: {}
+  extraVolumeMounts: []
+
+# Webroot shared between the app and the web server through an emptyDir.
+webroot:
+  enabled: false
+  appMountPath: ""        # where the app sees it (an app entrypoint may fill it itself)
+  webServerMountPath: /srv
+  copyFrom: ""            # if set, an init container copies this directory of the app image into the webroot
+
+# Named PersistentVolumeClaims, mounted in the app (and read-only in the web server if webServerMountPath is set).
+persistence: {}
+#  files:
+#    size: 1Gi
+#    storageClass: local-path
+#    mountPath: /var/www/html/web/sites/default/files
+#    webServerMountPath: /srv/sites/default/files
+
+service:
+  port: 80
+
+ingress:
+  enabled: true
+  className: traefik
+  host: ""   # required when enabled
+  annotations: {}
+
+podSecurityContext:
+  seccompProfile:
+    type: RuntimeDefault
+
+imagePullSecrets: []   # e.g. [{name: registry-pull}]
+terminationGracePeriodSeconds: 30
+
+# Extension points: more containers and volumes in the same pod.
+extraContainers: []
+extraVolumes: []

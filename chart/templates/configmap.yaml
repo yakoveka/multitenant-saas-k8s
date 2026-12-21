@@ -1,0 +1,10 @@
+{{- if and .Values.webServer.enabled .Values.webServer.config }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-web
+  labels:
+    {{- include "tenant.labels" . | nindent 4 }}
+data:
+  {{- toYaml .Values.webServer.config | nindent 2 }}
+{{- end }}

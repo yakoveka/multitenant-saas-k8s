@@ -1,0 +1,125 @@
+{{- $web := .Values.webServer }}
+{{- $webroot := .Values.webroot }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "tenant.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "tenant.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tenant.selectorLabels" . | nindent 8 }}
+      {{- if $web.enabled }}
+      annotations:
+        # Roll the pod when the web-server config changes.
+        checksum/web-config: {{ toYaml $web.config | sha256sum }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if and $webroot.enabled $webroot.copyFrom }}
+      initContainers:
+        # The web server needs the app's static files; this copies them out of the app image.
+        - name: copy-webroot
+          image: {{ required "app.image is required" .Values.app.image }}
+          command: ["cp", "-a", "{{ $webroot.copyFrom }}/.", "/webroot/"]
+          {{- with .Values.app.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: webroot
+              mountPath: /webroot
+      {{- end }}
+      containers:
+        - name: app
+          image: {{ required "app.image is required" .Values.app.image }}
+          ports:
+            - name: app
+              containerPort: {{ .Values.app.port }}
+          {{- with .Values.app.env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.app.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- include "tenant.containerExtras" .Values.app | trim | nindent 10 }}
+          volumeMounts:
+            {{- if and $webroot.enabled $webroot.appMountPath }}
+            - name: webroot
+              mountPath: {{ $webroot.appMountPath }}
+            {{- end }}
+            {{- range $name, $p := .Values.persistence }}
+            - name: {{ $name }}
+              mountPath: {{ $p.mountPath }}
+            {{- end }}
+            {{- with .Values.app.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        {{- if $web.enabled }}
+        - name: web
+          image: {{ required "webServer.image is required" $web.image }}
+          ports:
+            - name: http
+              containerPort: {{ $web.port }}
+          {{- include "tenant.containerExtras" $web | trim | nindent 10 }}
+          volumeMounts:
+            {{- if $web.config }}
+            - name: web-config
+              mountPath: {{ $web.configMountPath }}
+              readOnly: true
+            {{- end }}
+            {{- if $webroot.enabled }}
+            # Not readOnly: runc can't create a nested mount point (a PVC's webServerMountPath) inside a
+            # read-only mount, and the path is usually missing from the copied webroot.
+            - name: webroot
+              mountPath: {{ $webroot.webServerMountPath }}
+            {{- end }}
+            {{- range $name, $p := .Values.persistence }}
+            {{- if $p.webServerMountPath }}
+            - name: {{ $name }}
+              mountPath: {{ $p.webServerMountPath }}
+              readOnly: true
+            {{- end }}
+            {{- end }}
+            {{- with $web.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        {{- end }}
+        {{- with .Values.extraContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      volumes:
+        {{- if $webroot.enabled }}
+        - name: webroot
+          emptyDir: {}
+        {{- end }}
+        {{- if and $web.enabled $web.config }}
+        - name: web-config
+          configMap:
+            name: {{ .Release.Name }}-web
+        {{- end }}
+        {{- range $name, $p := .Values.persistence }}
+        - name: {{ $name }}
+          persistentVolumeClaim:
+            claimName: {{ $.Release.Name }}-{{ $name }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}

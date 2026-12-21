@@ -23,7 +23,7 @@ plan and task board live, the private overlay repo) is in the gitignored `CLAUDE
 | Command | What |
 |---|---|
 | `scripts/leak-check.sh` | Scan staged files (default) or `--all` tracked files |
-| `helm lint chart/` | Chart lint (helm not installed yet) |
-| `helm template chart/ \| kubeconform -strict -summary` | Schema check of rendered manifests (kubeconform not installed yet) |
+| `helm lint chart/ -f fleet/tenants/demo.yaml` | Chart lint (helm v4.3.3, mise) |
+| `helm template demo chart/ -f fleet/tenants/demo.yaml \| kubeconform -strict -summary -kubernetes-version 1.37.0` | Schema check of rendered manifests (kubeconform v0.8.0, mise) |
 
 Hooks: `git config core.hooksPath .githooks` once per clone.

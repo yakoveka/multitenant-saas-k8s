@@ -1,0 +1,5 @@
+apiVersion: v2
+name: tenant
+description: One tenant of a multi-tenant PHP app; an app container with an optional web-server sidecar.
+type: application
+version: 0.1.0
