@@ -532,3 +532,61 @@ kubectl delete -f platform/mariadb/application.yaml   # non-cascade: resources s
 kubectl -n platform delete statefulset mariadb        # the PVC and its data stay
 kubectl delete namespace platform                     # deletes the PVC: the data is gone
 ```
+
+## Tenant chart
+
+`chart/` (`tenant` 0.1.0, Helm **v4.3.3**, kubeconform **v0.8.0**) installed by hand for the demo tenant
+`fleet/tenants/demo.yaml`: stock **Drupal 11.5.1** on PHP-FPM (`drupal:11.5.1-fpm`) behind a **Caddy 2.11.9**
+sidecar (`caddy:2.11.9-alpine`), both pinned by digest with `linux/arm64/v8` included. One release per namespace
+`tenant-<slug>`. The ApplicationSet takes over the install later.
+
+| Piece | How |
+|---|---|
+| Pod | `app` (FPM on 9000) and `web` (Caddy on 8080, FastCGI to `127.0.0.1:9000`) |
+| Webroot | An init container copies `/opt/drupal/web` from the app image into an emptyDir that Caddy serves |
+| Files | PVC `demo-files` (`local-path`, `helm.sh/resource-policy: keep`): read-write in FPM, read-only in Caddy |
+| Routing | Service `demo` port 80 → Caddy; Ingress `demo.example.com` on Traefik |
+| Probes | FPM: tcp 9000. Caddy: readiness `GET /` through FPM (the installer redirect counts), liveness `/healthz` |
+| Security | FPM: all capabilities dropped except CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID (a root master setuids its workers), no privilege escalation. Caddy: uid 1000, read-only rootfs, no capabilities |
+| Resources | FPM request 50m / 128Mi, limit 1 CPU / 1Gi. Caddy request 10m / 32Mi, limit 128Mi |
+
+Checked on the workstation before the first run: the same images, caps and mounts in Docker serve the Drupal
+installer (`/core/install.php` 200), static files from Caddy and `/healthz`. A PVC mounted inside a **read-only**
+webroot mount fails in runc (`make mountpoint …: read-only file system`), so the webroot mount in Caddy is
+read-write. Without a database the site stays at the installer; that page is the check.
+
+### 1. Lint and render (workstation)
+
+```sh
+helm lint chart/ -f fleet/tenants/demo.yaml
+helm template demo chart/ -n tenant-demo -f fleet/tenants/demo.yaml \
+  | kubeconform -strict -summary -kubernetes-version 1.37.0       # Valid: 5, Invalid: 0
+```
+
+### 2. Install (workstation)
+
+```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
+free -m                                                           # on the node: baseline "available"
+helm install demo chart/ -n tenant-demo --create-namespace -f fleet/tenants/demo.yaml
+kubectl -n tenant-demo rollout status deploy/demo --timeout=600s   # the first pull takes a few minutes
+kubectl -n tenant-demo get pods,pvc,svc,ingress                   # 2/2 Running; demo-files Bound
+```
+
+### 3. Through the Ingress (node)
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: demo.example.com' http://127.0.0.1:30080/                  # 302
+curl -s -H 'Host: demo.example.com' http://127.0.0.1:30080/core/install.php | grep -o '<title>[^<]*'          # <title>Choose language | Drupal
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: demo.example.com' http://127.0.0.1:30080/core/misc/drupal.js # 200
+```
+
+Then `free -m` against the baseline.
+
+### Rollback
+
+```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
+helm uninstall demo -n tenant-demo            # the PVC stays (resource-policy keep)
+kubectl delete namespace tenant-demo          # deletes the PVC: the files are gone
+```
