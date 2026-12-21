@@ -1,5 +1,6 @@
 # Demo tenant: stock Drupal on PHP-FPM behind a Caddy sidecar. Values for chart/.
-# Installed by hand for now (docs/runbook.md, "Tenant chart"); the ApplicationSet takes over later.
+# Installed with helm for now (docs/runbook.md, "Tenant chart" and "Lifecycle Jobs"); the ApplicationSet takes
+# over later.
 app:
   image: drupal:11.5.1-fpm@sha256:d9715049c442df2fb760f266b10ce90254f9c5627c67e8263f3a9c102cf7a66c
   resources:
@@ -10,7 +11,7 @@ app:
       cpu: "1"
       memory: 1Gi
   # The FPM master runs as root and setuids its workers to www-data, so the container keeps the few caps that
-  # needs instead of running non-root. The Drupal installer writes settings.php, so the root fs stays writable.
+  # needs instead of running non-root. The root fs stays writable; a read-only one is not tried yet.
   securityContext:
     allowPrivilegeEscalation: false
     capabilities:
@@ -25,6 +26,171 @@ app:
       port: app
     periodSeconds: 20
     failureThreshold: 3
+  # On a rolling update Traefik drops the old pod's endpoint a moment after SIGTERM. Without the wait, FPM and Caddy
+  # stop at once and a request in that gap gets a 502 (seen once in 342 probes on 2026-12-21).
+  lifecycle:
+    preStop:
+      sleep: {seconds: 5}
+  env:
+    - {name: DB_HOST, value: mariadb.platform.svc}
+    - {name: DB_PORT, value: "3306"}
+    - {name: DB_NAME, value: demo}
+    - {name: DB_USER, value: demo}
+    - {name: SITE_HOST, value: demo.example.com}
+  # DB_PASSWORD and DRUPAL_HASH_SALT (docs/runbook.md, "Lifecycle Jobs").
+  envFrom:
+    - secretRef:
+        name: tenant-env
+  # The image ships no settings.php. The image's FPM pool sets clear_env = no, so the workers see this env.
+  configFiles:
+    settings.php:
+      mountPath: /opt/drupal/web/sites/default/settings.php
+      content: |
+        <?php
+        // Everything tenant-specific comes from the environment: plain values and the tenant Secret.
+        $databases['default']['default'] = [
+          'driver' => 'mysql',
+          'namespace' => 'Drupal\\mysql\\Driver\\Database\\mysql',
+          'autoload' => 'core/modules/mysql/src/Driver/Database/mysql/',
+          'host' => getenv('DB_HOST'),
+          'port' => getenv('DB_PORT'),
+          'database' => getenv('DB_NAME'),
+          'username' => getenv('DB_USER'),
+          'password' => getenv('DB_PASSWORD'),
+          'prefix' => '',
+          'collation' => 'utf8mb4_general_ci',
+        ];
+        $settings['hash_salt'] = getenv('DRUPAL_HASH_SALT');
+        // An existing sync directory (the config-sync emptyDir) is one of the three things that let the installer
+        // accept this read-only settings.php; the database settings and hash_salt are the other two.
+        $settings['config_sync_directory'] = '../config/sync';
+        $settings['trusted_host_patterns'] = ['^' . preg_quote(getenv('SITE_HOST')) . '$'];
+    lifecycle.php:
+      mountPath: /k8s/lifecycle.php
+      content: |
+        <?php
+        // Lifecycle of the stock demo site. Runs from /opt/drupal/web as www-data.
+        //   php lifecycle.php install   install container: install an empty database, skip an installed one
+        //   php lifecycle.php deploy    pre-upgrade hook Job: rebuild the caches of an installed site, skip otherwise
+        // "Installed" means core.extension is in the config table. A table count alone is not enough: any bootstrap
+        // of an empty database (even `dr cache:rebuild`) leaves tables behind.
+
+        $mode = $argv[1] ?? '';
+        if (!in_array($mode, ['install', 'deploy'], TRUE)) {
+          fwrite(STDERR, "usage: php lifecycle.php install|deploy\n");
+          exit(2);
+        }
+
+        $pdo = new PDO(
+          sprintf('mysql:host=%s;port=%s;dbname=%s', getenv('DB_HOST'), getenv('DB_PORT'), getenv('DB_NAME')),
+          getenv('DB_USER'),
+          getenv('DB_PASSWORD'),
+        );
+        $tables = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
+        $installed = in_array('config', $tables, TRUE)
+          && $pdo->query("SELECT COUNT(*) FROM config WHERE collection = '' AND name = 'core.extension'")->fetchColumn() > 0;
+        $pdo = NULL;
+
+        if ($mode === 'deploy') {
+          if (!$installed) {
+            echo "deploy: site not installed, nothing to do\n";
+            exit(0);
+          }
+          passthru('../vendor/bin/dr cache:rebuild', $status);
+          exit($status);
+        }
+
+        if ($installed) {
+          echo "install: already installed\n";
+          exit(0);
+        }
+        // Never overwrite a database that holds something else.
+        if ($tables) {
+          fwrite(STDERR, sprintf("install: database not empty (%d tables) but no site installed; empty it by hand\n", count($tables)));
+          exit(1);
+        }
+
+        $class_loader = require 'autoload.php';
+        require_once 'core/includes/install.core.inc';
+        // Nobody logs in with it: the password is random and never printed.
+        $password = bin2hex(random_bytes(16));
+        install_drupal($class_loader, [
+          'interactive' => FALSE,
+          'parameters' => ['profile' => 'minimal', 'langcode' => 'en'],
+          'forms' => [
+            'install_configure_form' => [
+              'site_name' => 'Demo tenant',
+              'site_mail' => 'admin@example.com',
+              'account' => [
+                'name' => 'admin',
+                'mail' => 'admin@example.com',
+                'pass' => ['pass1' => $password, 'pass2' => $password],
+              ],
+              'enable_update_status_module' => NULL,
+              'enable_update_status_emails' => NULL,
+            ],
+          ],
+        ]);
+        echo "install: done\n";
+  extraVolumeMounts:
+    - name: config-sync
+      mountPath: /opt/drupal/config/sync
+
+# Runs through the image entrypoint as root: hand the files PVC to www-data, then install as www-data.
+install:
+  enabled: true
+  args:
+    - sh
+    - -c
+    - chown www-data web/sites/default/files && cd web && exec su -s /bin/sh www-data -c 'php /k8s/lifecycle.php install'
+
+hooks:
+  # Database and user on the shared MariaDB. Idempotent: ALTER USER sets the password from the Secret each run.
+  # Root's password never leaves the platform namespace; db-demo holds the same DB_PASSWORD as tenant-env.
+  database:
+    events: [pre-install, pre-upgrade]
+    weight: -10
+    namespace: platform
+    image: mariadb:10.11.20@sha256:c337adf7a93246ddfda55015e45c8c7a0c7cb04674e4fcde7f8c471dd4f1cf71
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        printf '%s\n' \
+          "CREATE DATABASE IF NOT EXISTS \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;" \
+          "CREATE USER IF NOT EXISTS '$DB_USER'@'%' IDENTIFIED BY '$DB_PASSWORD';" \
+          "ALTER USER '$DB_USER'@'%' IDENTIFIED BY '$DB_PASSWORD';" \
+          "GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'%';" \
+          | mariadb -h mariadb -uroot
+        echo "database: $DB_NAME ready"
+    env:
+      - {name: MYSQL_PWD, valueFrom: {secretKeyRef: {name: mariadb-root, key: password}}}
+      - {name: DB_PASSWORD, valueFrom: {secretKeyRef: {name: db-demo, key: password}}}
+      - {name: DB_NAME, value: demo}
+      - {name: DB_USER, value: demo}
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        memory: 128Mi
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 999   # the image's mysql user
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+  # The stock image has no CLI for database updates; the demo deploy rebuilds caches only.
+  deploy:
+    events: [pre-upgrade]
+    weight: 0
+    useApp: true
+    args:
+      - sh
+      - -c
+      - cd web && exec su -s /bin/sh www-data -c 'php /k8s/lifecycle.php deploy'
 
 webServer:
   enabled: true
@@ -62,11 +228,14 @@ webServer:
     readOnlyRootFilesystem: true
     capabilities:
       drop: ["ALL"]
-  # Through Caddy to FPM: Drupal answers. Before install it redirects to the installer, which counts as success.
+  # Through Caddy to FPM: the installed site answers 200 (the minimal profile's front page is the login form).
+  # trusted_host_patterns accept only SITE_HOST, so the probe sends it.
   readinessProbe:
     httpGet:
       path: /
       port: http
+      httpHeaders:
+        - {name: Host, value: demo.example.com}
     periodSeconds: 10
     timeoutSeconds: 5
   livenessProbe:
@@ -74,6 +243,9 @@ webServer:
       path: /healthz
       port: http
     periodSeconds: 20
+  lifecycle:
+    preStop:
+      sleep: {seconds: 5}
   extraVolumeMounts:
     - name: caddy-data
       mountPath: /data
@@ -99,4 +271,6 @@ extraVolumes:
   - name: caddy-data
     emptyDir: {}
   - name: caddy-config
+    emptyDir: {}
+  - name: config-sync
     emptyDir: {}

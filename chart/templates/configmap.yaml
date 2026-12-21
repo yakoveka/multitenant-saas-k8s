@@ -8,3 +8,14 @@ metadata:
 data:
   {{- toYaml .Values.webServer.config | nindent 2 }}
 {{- end }}
+{{- with .Values.app.configFiles }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $.Release.Name }}-app
+  labels:
+    {{- include "tenant.labels" $ | nindent 4 }}
+data:
+  {{- include "tenant.appConfigData" $ | nindent 2 }}
+{{- end }}

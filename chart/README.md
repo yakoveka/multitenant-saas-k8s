@@ -16,15 +16,31 @@ helm template demo chart/ -n tenant-demo -f fleet/tenants/demo.yaml | kubeconfor
 | `app.image` | Required. `repository:tag@sha256:digest` |
 | `app.port` | Container port, 9000 by default |
 | `app.env`, `app.envFrom` | Plain env and Secret references (e.g. a decrypted SealedSecret) |
-| `app.resources`, `app.securityContext`, `app.*Probe` | Passed through as written |
+| `app.resources`, `app.securityContext`, `app.*Probe`, `app.lifecycle` | Passed through as written (also under `webServer`). A `preStop` sleep lets a terminating pod serve until the ingress drops its endpoint |
 | `webServer.enabled` | Adds the `web` sidecar; the Service then targets it instead of the app |
 | `webServer.config` | File name → content, mounted read-only at `webServer.configMountPath`. A change rolls the pod |
 | `webroot.enabled` | An emptyDir shared by both containers |
 | `webroot.copyFrom` | Optional. An init container copies this app-image directory into the webroot. Leave it empty when the app's entrypoint fills `webroot.appMountPath` itself |
+| `app.configFiles.<file>` | `mountPath` + `content`: one read-only file in the app, the install container and `useApp` hooks (settings, lifecycle scripts). A change rolls the pod |
+| `install` | `enabled`, `command`/`args`, `resources`. An init container with the app's image, env and mounts that installs the site before anything can reach it. Runs on every pod start, so it must skip an installed site |
+| `hooks.<name>` | A Helm hook Job: `events`, `weight`, `namespace`, `image` or `useApp: true` (the app's image, env, pull secrets, securityContext and config files), `command`/`args`, `env`, `envFrom`, `resources`, `securityContext`, `activeDeadlineSeconds`. One attempt; a failed Job stays for its logs |
 | `persistence.<name>` | A PVC (`size`, `storageClass`), mounted at `mountPath` in the app and read-only at `webServerMountPath` in the sidecar. Kept on `helm uninstall` |
 | `ingress.host`, `ingress.className` | Required host; `traefik` by default |
 | `imagePullSecrets`, `podSecurityContext` | Pod level |
 | `extraContainers`, `extraVolumes`, `*.extraVolumeMounts` | Extension points |
+
+## Lifecycle
+
+```text
+helm install / Argo CD sync
+  ├─ hook  <release>-database   pre-install,pre-upgrade  weight -10  (e.g. in the database's namespace)
+  ├─ hook  <release>-deploy     pre-upgrade              weight 0    (new app image: migrations, cache rebuild)
+  └─ Deployment
+       └─ init: copy-webroot → install (skips an installed site) → app + web start → probes → Service
+```
+
+Argo CD runs `pre-install` and `pre-upgrade` hooks as PreSync on every sync, so each step checks its own state
+first. Runbook: `docs/runbook.md`, "Lifecycle Jobs".
 
 ## From docker compose
 

@@ -15,7 +15,46 @@ app:
   startupProbe: {}
   readinessProbe: {}
   livenessProbe: {}
+  # e.g. {preStop: {sleep: {seconds: 5}}}: keep serving while the ingress drops a terminating pod's endpoint.
+  lifecycle: {}
   extraVolumeMounts: []
+  # File name -> {mountPath, content}: settings, lifecycle scripts. Rendered into the ConfigMap <release>-app and
+  # mounted read-only, one file each, in the app, the install container and every hook with useApp. A change rolls
+  # the pod.
+  configFiles: {}
+  #  settings.php:
+  #    mountPath: /opt/drupal/web/sites/default/settings.php
+  #    content: |
+  #      <?php ...
+
+# Site install as an init container with the app's image, env and mounts. It runs before the app and web
+# containers start, so no probe or request reaches a half-installed site. It runs on every pod start: the command
+# must skip an installed site, and must refuse to overwrite a database it did not install.
+install:
+  enabled: false
+  command: []     # replaces the image entrypoint; leave empty to keep it
+  args: []
+  resources: {}   # defaults to app.resources
+
+# Helm hook Jobs: name -> spec. Argo CD maps pre-install and pre-upgrade to PreSync and runs them on every sync, so
+# each Job must check its own state first. A failed Job stays for its logs; a succeeded one is deleted.
+hooks: {}
+#  deploy:
+#    events: [pre-upgrade]
+#    weight: 0
+#    useApp: true        # the app's image, env, envFrom, securityContext, pull secrets and configFiles
+#    args: [sh, /k8s/deploy.sh]
+#  database:
+#    events: [pre-install, pre-upgrade]
+#    weight: -10
+#    namespace: platform # default: the release namespace
+#    image: mariadb:...
+#    command: [sh, -c, "..."]
+#    env: []
+#    envFrom: []
+#    securityContext: {}
+#    resources: {}
+#    activeDeadlineSeconds: 1800
 
 # Optional web-server sidecar in front of the app (e.g. Caddy talking FastCGI to 127.0.0.1:<app.port>).
 # When it is off, the Service points straight at app.port.
@@ -35,6 +74,7 @@ webServer:
   startupProbe: {}
   readinessProbe: {}
   livenessProbe: {}
+  lifecycle: {}
   extraVolumeMounts: []
 
 # Webroot shared between the app and the web server through an emptyDir.

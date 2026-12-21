@@ -15,10 +15,15 @@ spec:
     metadata:
       labels:
         {{- include "tenant.selectorLabels" . | nindent 8 }}
-      {{- if $web.enabled }}
+      {{- if or $web.enabled .Values.app.configFiles }}
       annotations:
-        # Roll the pod when the web-server config changes.
+        # Roll the pod when a mounted config changes.
+        {{- if $web.enabled }}
         checksum/web-config: {{ toYaml $web.config | sha256sum }}
+        {{- end }}
+        {{- with .Values.app.configFiles }}
+        checksum/app-config: {{ toYaml . | sha256sum }}
+        {{- end }}
       {{- end }}
     spec:
       automountServiceAccountToken: false
@@ -31,8 +36,10 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if and $webroot.enabled $webroot.copyFrom }}
+      {{- $install := .Values.install }}
+      {{- if or (and $webroot.enabled $webroot.copyFrom) $install.enabled }}
       initContainers:
+        {{- if and $webroot.enabled $webroot.copyFrom }}
         # The web server needs the app's static files; this copies them out of the app image.
         - name: copy-webroot
           image: {{ required "app.image is required" .Values.app.image }}
@@ -44,6 +51,37 @@ spec:
           volumeMounts:
             - name: webroot
               mountPath: /webroot
+        {{- end }}
+        {{- if $install.enabled }}
+        - name: install
+          image: {{ required "app.image is required" .Values.app.image }}
+          {{- with $install.command }}
+          command:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $install.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.app.env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.app.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with ($install.resources | default .Values.app.resources) }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.app.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            {{- include "tenant.appVolumeMounts" . | trim | nindent 12 }}
+        {{- end }}
       {{- end }}
       containers:
         - name: app
@@ -61,17 +99,7 @@ spec:
           {{- end }}
           {{- include "tenant.containerExtras" .Values.app | trim | nindent 10 }}
           volumeMounts:
-            {{- if and $webroot.enabled $webroot.appMountPath }}
-            - name: webroot
-              mountPath: {{ $webroot.appMountPath }}
-            {{- end }}
-            {{- range $name, $p := .Values.persistence }}
-            - name: {{ $name }}
-              mountPath: {{ $p.mountPath }}
-            {{- end }}
-            {{- with .Values.app.extraVolumeMounts }}
-            {{- toYaml . | nindent 12 }}
-            {{- end }}
+            {{- include "tenant.appVolumeMounts" . | trim | nindent 12 }}
         {{- if $web.enabled }}
         - name: web
           image: {{ required "webServer.image is required" $web.image }}
@@ -114,6 +142,11 @@ spec:
         - name: web-config
           configMap:
             name: {{ .Release.Name }}-web
+        {{- end }}
+        {{- if .Values.app.configFiles }}
+        - name: app-config
+          configMap:
+            name: {{ .Release.Name }}-app
         {{- end }}
         {{- range $name, $p := .Values.persistence }}
         - name: {{ $name }}
