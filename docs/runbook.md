@@ -583,6 +583,9 @@ curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: demo.example.com' http://127.
 
 Then `free -m` against the baseline.
 
+First run (2026-12-21): lint clean, kubeconform `Valid: 5`, pod 2/2 Running 81 s after the install (cold pulls),
+all three curls as expected. The tenant took about 110 MiB of available memory (4262 → 4153 MiB).
+
 ### Rollback
 
 ```sh
