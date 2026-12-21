@@ -593,3 +593,126 @@ export KUBECONFIG=~/.kube/k3s-homelab.yaml
 helm uninstall demo -n tenant-demo            # the PVC stays (resource-policy keep)
 kubectl delete namespace tenant-demo          # deletes the PVC: the files are gone
 ```
+
+## Lifecycle Jobs
+
+Chart `tenant` 0.2.0 runs the tenant's lifecycle without manual steps. The demo tenant installs stock Drupal
+(minimal profile) into its own database on the shared MariaDB.
+
+| Step | Where | When | Demo command |
+|---|---|---|---|
+| Database and user | Hook Job `<release>-database` in `platform` (weight -10) | pre-install, pre-upgrade | Idempotent SQL as root: `CREATE … IF NOT EXISTS`, `ALTER USER` sets the password from the Secret |
+| Site install | Init container `install` in the Deployment | Every pod start, before `app` and `web` | `lifecycle.php install`: install an empty database, skip an installed one, refuse anything else |
+| Deploy | Hook Job `<release>-deploy` in the tenant namespace (weight 0), the new app image | pre-upgrade | `lifecycle.php deploy`: rebuild caches if installed, else nothing |
+
+Why the install is an init container and not a hook:
+
+- **No traffic to a half-installed site.** Init containers finish before the app and web containers start, so
+  no probe or request can boot a half-installed site. Such a request caches routes and fields mid-install, and
+  those caches outlive the install.
+- **It has the volumes.** A pre-install hook runs before the release's PVCs exist.
+- **It works the same under Argo CD.** Argo CD renders the chart with `helm template` and maps `pre-install` and
+  `pre-upgrade` to PreSync. It runs them on every sync, because it can't tell an install from an upgrade.
+  Every step therefore checks its own state first. A failing PreSync Job stops the sync before the Deployment is
+  applied (Argo CD docs, stable; the v3.6.6 pages are not published).
+
+Hook Jobs run once (`backoffLimit: 0`). A succeeded Job is deleted, and a failed one stays for its logs. Hooks
+start before the release's own ConfigMap is created or updated, so hooks with `useApp` mount a hook copy,
+`<release>-hook-files`. Helm leaves that copy behind on uninstall.
+
+| Failure | Effect |
+|---|---|
+| Database Job | `helm install`/`upgrade` fails; nothing else is applied |
+| Install container | The pod stays in `Init:Error`/`Init:CrashLoopBackOff`; Service has no endpoint |
+| Deploy Job | `helm upgrade` fails; the Deployment keeps the old image. No automatic rollback of the database |
+
+"Installed" means `core.extension` is in the `config` table. A table count is not enough. Any bootstrap of an empty
+database leaves tables behind: `dr cache:rebuild` on an empty database created `menu_tree`.
+
+Checked on the workstation (Docker, the same images and caps, 2026-12-21):
+
+- **Install:** an empty database installs in about 1 s, and a rerun prints `already installed`. A database with
+  one stray table is refused. The front page returns 200 with `Log in | Demo tenant`.
+- **Deploy:** on an empty database it does nothing. On an installed site it rebuilds caches.
+- **Database Job:** runs twice with exit 0 (uid 999, read-only root fs, no caps), and the new user logs in.
+- **Read-only settings.php:** the installer accepts it, but only when the config sync directory already exists,
+  the database settings are valid and `hash_salt` is set. That is why the demo mounts an emptyDir at
+  `/opt/drupal/config/sync`.
+
+### 1. Seal the demo secrets (workstation)
+
+`DB_PASSWORD` goes into two Secrets: `tenant-env` for the site and `db-demo` for the database Job, which runs next
+to the MariaDB root Secret. The values go straight from `openssl` into `kubeseal`; only the sealed form reaches disk.
+
+```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
+mkdir -p secrets/tenants secrets/platform
+DB_PW="$(openssl rand -hex 24)"
+printf 'DB_PASSWORD=%s\nDRUPAL_HASH_SALT=%s\n' "$DB_PW" "$(openssl rand -hex 32)" \
+  | kubectl create secret generic tenant-env -n tenant-demo \
+      --from-env-file=/dev/stdin --dry-run=client -o yaml \
+  | kubeseal --format yaml > secrets/tenants/demo-env.sealedsecret.yaml
+printf '%s' "$DB_PW" \
+  | kubectl create secret generic db-demo -n platform \
+      --from-file=password=/dev/stdin --dry-run=client -o yaml \
+  | kubeseal --format yaml > secrets/platform/db-demo.sealedsecret.yaml
+unset DB_PW
+kubectl apply -f secrets/tenants/demo-env.sealedsecret.yaml
+kubectl apply -f secrets/platform/db-demo.sealedsecret.yaml
+kubectl -n tenant-demo get secret tenant-env   # appears within seconds
+kubectl -n platform get secret db-demo
+```
+
+Commit both sealed files.
+
+### 2. Upgrade the demo to 0.2.0 (workstation)
+
+The upgrade runs the path Argo CD takes on a first sync. The database Job creates the database. The deploy Job
+finds no site and does nothing. Then the new pod's install container installs the site.
+
+```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
+helm upgrade demo chart/ -n tenant-demo -f fleet/tenants/demo.yaml   # returns after both hook Jobs succeed
+kubectl -n tenant-demo get events --field-selector involvedObject.kind=Job   # demo-deploy: Completed
+kubectl -n platform get events --field-selector involvedObject.kind=Job      # demo-database: Completed
+kubectl -n tenant-demo rollout status deploy/demo --timeout=600s
+kubectl -n tenant-demo logs deploy/demo -c install                   # install: done
+```
+
+### 3. Through the Ingress (node)
+
+```sh
+curl -s -H 'Host: demo.example.com' http://127.0.0.1:30080/ | grep -o '<title>[^<]*'   # <title>Log in | Demo tenant
+```
+
+### 4. Upgrade again and restart (workstation)
+
+```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
+helm upgrade demo chart/ -n tenant-demo -f fleet/tenants/demo.yaml
+kubectl -n tenant-demo rollout restart deploy/demo
+kubectl -n tenant-demo rollout status deploy/demo --timeout=300s
+kubectl -n tenant-demo logs deploy/demo -c install                   # install: already installed
+```
+
+The second upgrade's deploy Job finds the site and rebuilds caches. The restart shows the install container
+skipping an installed site.
+
+First run (2026-12-21), with every check as expected:
+
+- **First upgrade:** both hook Jobs completed in about 5 s each, and the install container printed `install: done`.
+- **Node:** the curl showed `Log in | Demo tenant`.
+- **Second upgrade and restart:** the deploy Job completed, and the install container printed `already installed`.
+
+The private overlay's tenant then found a rolling-update gap. One restart, with a probe every second through the
+Ingress, saw one 502 in 342 probes. The old pod's containers stopped on SIGTERM while Traefik still routed to it.
+Both containers now sleep 5 s in `preStop` (`app.lifecycle`, `webServer.lifecycle`). The next restart had 0
+failures in 50 probes.
+
+### Rollback
+
+```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
+helm rollback demo 1 -n tenant-demo           # back to chart 0.1.0 (the installer page); the database stays
+kubectl -n platform exec mariadb-0 -- sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -uroot -e "DROP DATABASE IF EXISTS demo; DROP USER IF EXISTS demo"'
+```
