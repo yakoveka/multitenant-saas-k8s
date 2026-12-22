@@ -72,12 +72,13 @@ app:
         // Lifecycle of the stock demo site. Runs from /opt/drupal/web as www-data.
         //   php lifecycle.php install   install container: install an empty database, skip an installed one
         //   php lifecycle.php deploy    pre-upgrade hook Job: rebuild the caches of an installed site, skip otherwise
+        //   php lifecycle.php cron      cron Job: run the site's cron once the install has finished, skip otherwise
         // "Installed" means core.extension is in the config table. A table count alone is not enough: any bootstrap
         // of an empty database (even `dr cache:rebuild`) leaves tables behind.
 
         $mode = $argv[1] ?? '';
-        if (!in_array($mode, ['install', 'deploy'], TRUE)) {
-          fwrite(STDERR, "usage: php lifecycle.php install|deploy\n");
+        if (!in_array($mode, ['install', 'deploy', 'cron'], TRUE)) {
+          fwrite(STDERR, "usage: php lifecycle.php install|deploy|cron\n");
           exit(2);
         }
 
@@ -89,6 +90,10 @@ app:
         $tables = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
         $installed = in_array('config', $tables, TRUE)
           && $pdo->query("SELECT COUNT(*) FROM config WHERE collection = '' AND name = 'core.extension'")->fetchColumn() > 0;
+        // core.extension appears early in an install, so cron needs the installer's own "done" mark: booting a
+        // half-installed site caches routes and fields that outlive the install.
+        $finished = $installed && in_array('key_value', $tables, TRUE)
+          && $pdo->query("SELECT value FROM key_value WHERE collection = 'state' AND name = 'install_task'")->fetchColumn() === serialize('done');
         $pdo = NULL;
 
         if ($mode === 'deploy') {
@@ -98,6 +103,22 @@ app:
           }
           passthru('../vendor/bin/dr cache:rebuild', $status);
           exit($status);
+        }
+
+        if ($mode === 'cron') {
+          if (!$finished) {
+            echo "cron: install not finished, nothing to do\n";
+            exit(0);
+          }
+          // The stock CLI has no cron command.
+          $class_loader = require 'autoload.php';
+          $request = Symfony\Component\HttpFoundation\Request::create('http://' . getenv('SITE_HOST') . '/');
+          $kernel = Drupal\Core\DrupalKernel::createFromRequest($request, $class_loader, 'prod');
+          $kernel->boot();
+          $kernel->preHandle($request);
+          $ok = $kernel->getContainer()->get('cron')->run();
+          echo $ok ? "cron: done\n" : "cron: failed, another run holds the lock\n";
+          exit($ok ? 0 : 1);
         }
 
         if ($installed) {
@@ -192,6 +213,57 @@ hooks:
       - -c
       - cd web && exec su -s /bin/sh www-data -c 'php /k8s/lifecycle.php deploy'
 
+cronJobs:
+  cron:
+    schedule: "*/15 * * * *"
+    useApp: true
+    activeDeadlineSeconds: 600
+    args:
+      - sh
+      - -c
+      - cd web && exec su -s /bin/sh www-data -c 'php /k8s/lifecycle.php cron'
+  # Nightly dump with the tenant's own database user. It is on the same disk as the database: it covers a bad
+  # migration, not a dead disk. The dump counts only once it is complete; the newest 7 stay, manual runs included.
+  db-dump:
+    schedule: "0 3 * * *"
+    image: mariadb:10.11.20@sha256:c337adf7a93246ddfda55015e45c8c7a0c7cb04674e4fcde7f8c471dd4f1cf71
+    command:
+      - bash
+      - -c
+      - |
+        set -euo pipefail
+        umask 077
+        out="/backups/$DB_NAME-$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
+        tmp="/backups/.partial-$HOSTNAME"
+        trap 'rm -f "$tmp"' EXIT
+        mariadb-dump --single-transaction --quick --no-tablespaces --default-character-set=utf8mb4 \
+          -h "$DB_HOST" -u "$DB_USER" "$DB_NAME" | gzip > "$tmp"
+        zcat "$tmp" | tail -n 1 | grep '^-- Dump completed'
+        mv "$tmp" "$out"
+        ls -1r /backups/"$DB_NAME"-*.sql.gz | tail -n +8 | xargs -r rm -f --
+        echo "db-dump: $out ($(stat -c %s "$out") bytes)"
+    env:
+      - {name: MYSQL_PWD, valueFrom: {secretKeyRef: {name: tenant-env, key: DB_PASSWORD}}}
+      - {name: DB_HOST, value: mariadb.platform.svc}
+      - {name: DB_NAME, value: demo}
+      - {name: DB_USER, value: demo}
+    mounts:
+      backups: /backups
+    backoffLimit: 2
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        memory: 128Mi
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 999   # the image's mysql user
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+
 webServer:
   enabled: true
   image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
@@ -263,6 +335,10 @@ persistence:
     storageClass: local-path
     mountPath: /opt/drupal/web/sites/default/files
     webServerMountPath: /srv/sites/default/files
+  # Database dumps: no mountPath, so only the db-dump job sees them.
+  backups:
+    size: 1Gi
+    storageClass: local-path
 
 ingress:
   host: demo.example.com

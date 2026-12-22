@@ -19,8 +19,8 @@ app:
   lifecycle: {}
   extraVolumeMounts: []
   # File name -> {mountPath, content}: settings, lifecycle scripts. Rendered into the ConfigMap <release>-app and
-  # mounted read-only, one file each, in the app, the install container and every hook with useApp. A change rolls
-  # the pod.
+  # mounted read-only, one file each, in the app, the install container and every hook and cron job with useApp. A
+  # change rolls the pod.
   configFiles: {}
   #  settings.php:
   #    mountPath: /opt/drupal/web/sites/default/settings.php
@@ -56,6 +56,28 @@ hooks: {}
 #    resources: {}
 #    activeDeadlineSeconds: 1800
 
+# CronJobs: name -> spec. Runs of one CronJob never overlap. A CronJob is created together with the Deployment, so
+# a tick can land while the site is still installing: the command must check that the install has finished.
+cronJobs: {}
+#  cron:
+#    schedule: "*/5 * * * *"
+#    timeZone: Etc/UTC   # default
+#    suspend: false      # true pauses the schedule
+#    useApp: true        # as in hooks, plus every persistence entry that has a mountPath
+#    command: [sh, /k8s/cron.sh]
+#  db-dump:
+#    schedule: "0 3 * * *"
+#    image: mariadb:...
+#    command: [bash, -c, "..."]
+#    mounts:             # persistence entry -> path in this job
+#      backups: /backups
+#    env: []
+#    envFrom: []
+#    securityContext: {}
+#    resources: {}
+#    backoffLimit: 0     # retries; 0 leaves it to the next tick
+#    activeDeadlineSeconds: 1800
+
 # Optional web-server sidecar in front of the app (e.g. Caddy talking FastCGI to 127.0.0.1:<app.port>).
 # When it is off, the Service points straight at app.port.
 webServer:
@@ -85,12 +107,16 @@ webroot:
   copyFrom: ""            # if set, an init container copies this directory of the app image into the webroot
 
 # Named PersistentVolumeClaims, mounted in the app (and read-only in the web server if webServerMountPath is set).
+# Without a mountPath only the cronJobs that list the claim in `mounts` see it.
 persistence: {}
 #  files:
 #    size: 1Gi
 #    storageClass: local-path
 #    mountPath: /var/www/html/web/sites/default/files
 #    webServerMountPath: /srv/sites/default/files
+#  backups:
+#    size: 1Gi
+#    storageClass: local-path
 
 service:
   port: 80

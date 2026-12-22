@@ -1,0 +1,101 @@
+{{- range $name, $c := .Values.cronJobs }}
+{{- $app := $.Values.app }}
+{{- $useApp := default false $c.useApp }}
+{{- $claims := dict }}
+{{- if $useApp }}
+{{- range $claim, $p := $.Values.persistence }}
+{{- if $p.mountPath }}{{ $_ := set $claims $claim $p.mountPath }}{{ end }}
+{{- end }}
+{{- end }}
+{{- range $claim, $path := $c.mounts }}
+{{- if not (hasKey $.Values.persistence $claim) }}{{ fail (printf "cronJobs.%s.mounts.%s has no persistence entry" $name $claim) }}{{ end }}
+{{- $_ := set $claims $claim $path }}
+{{- end }}
+{{- $configFiles := and $useApp $app.configFiles }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $.Release.Name }}-{{ $name }}
+  labels:
+    {{- include "tenant.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  schedule: {{ required (printf "cronJobs.%s.schedule is required" $name) $c.schedule | quote }}
+  timeZone: {{ $c.timeZone | default "Etc/UTC" }}
+  suspend: {{ default false $c.suspend }}
+  # A run still going at the next tick makes that tick skip. No startingDeadlineSeconds: after downtime the
+  # controller starts one Job for the latest missed run.
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: {{ $c.backoffLimit | default 0 }}
+      activeDeadlineSeconds: {{ $c.activeDeadlineSeconds | default 1800 }}
+      template:
+        metadata:
+          # Not the Deployment's selector labels, so the Service never sends traffic to a job pod.
+          labels:
+            app.kubernetes.io/instance: {{ $.Release.Name }}
+            app.kubernetes.io/component: {{ $name }}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          {{- with $.Values.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if $useApp }}
+          {{- with $.Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- end }}
+          containers:
+            - name: {{ $name }}
+              image: {{ ternary $app.image $c.image $useApp | required (printf "cronJobs.%s.image is required" $name) }}
+              {{- with $c.command }}
+              command:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              {{- with $c.args }}
+              args:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              {{- with concat (ternary $app.env list $useApp) ($c.env | default list) }}
+              env:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              {{- with concat (ternary $app.envFrom list $useApp) ($c.envFrom | default list) }}
+              envFrom:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              {{- with $c.resources | default (ternary $app.resources dict $useApp) }}
+              resources:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              {{- with $c.securityContext | default (ternary $app.securityContext dict $useApp) }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              {{- if or $claims $configFiles }}
+              volumeMounts:
+                {{- range $claim, $path := $claims }}
+                - name: {{ $claim }}
+                  mountPath: {{ $path }}
+                {{- end }}
+                {{- if $configFiles }}
+                {{- include "tenant.appConfigMounts" $ | trim | nindent 16 }}
+                {{- end }}
+          volumes:
+            {{- range $claim, $path := $claims }}
+            - name: {{ $claim }}
+              persistentVolumeClaim:
+                claimName: {{ $.Release.Name }}-{{ $claim }}
+            {{- end }}
+            {{- if $configFiles }}
+            - name: app-config
+              configMap:
+                name: {{ $.Release.Name }}-app
+            {{- end }}
+              {{- end }}
+{{- end }}

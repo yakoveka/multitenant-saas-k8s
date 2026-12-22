@@ -149,9 +149,11 @@ spec:
             name: {{ .Release.Name }}-app
         {{- end }}
         {{- range $name, $p := .Values.persistence }}
+        {{- if or $p.mountPath $p.webServerMountPath }}
         - name: {{ $name }}
           persistentVolumeClaim:
             claimName: {{ $.Release.Name }}-{{ $name }}
+        {{- end }}
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

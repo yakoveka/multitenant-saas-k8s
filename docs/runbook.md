@@ -716,3 +716,113 @@ export KUBECONFIG=~/.kube/k3s-homelab.yaml
 helm rollback demo 1 -n tenant-demo           # back to chart 0.1.0 (the installer page); the database stays
 kubectl -n platform exec mariadb-0 -- sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb -uroot -e "DROP DATABASE IF EXISTS demo; DROP USER IF EXISTS demo"'
 ```
+
+## CronJobs
+
+Chart `tenant` 0.3.0 adds `cronJobs`. They replace what a compose host does with cron entries or systemd timers.
+
+| CronJob | Schedule (UTC) | What |
+|---|---|---|
+| `demo-cron` | Every 15 min | The app image as www-data: `lifecycle.php cron` runs the site's cron |
+| `demo-db-dump` | 03:00 | The MariaDB image with the tenant's own database user: a gzipped dump on the PVC `demo-backups`, newest 7 kept |
+
+- **A tick can hit an install.** The CronJobs exist as soon as the Deployment does, while the install container still
+  runs. `core.extension` is already in the database then, so the cron command waits for the installer's own
+  `install_task = done`.
+- **No overlap.** `concurrencyPolicy: Forbid` skips a tick while the previous run is still going.
+- **Missed runs.** `startingDeadlineSeconds` is not set, so after downtime the controller starts one Job for the
+  latest missed run.
+- **Time zone.** `timeZone` is always set. Without it, the schedule follows the controller manager's local time.
+- **A dump counts only when complete.** The job writes to a temporary file, checks for the `Dump completed` line and
+  then renames it.
+- **The app never sees the dumps.** `backups` has no `mountPath`, so only the dump job mounts it.
+
+This is not a real backup. The dumps are on the same disk as the database, and deleting the namespace deletes them.
+
+Checked on the workstation (Docker, the rendered manifests' images, users and caps, 2026-12-22):
+
+- **Cron:** skipped an empty database and an unfinished install, and ran on an installed site.
+- **Dump:** restored into a scratch database, all 25 tables had the same `CHECKSUM TABLE` result.
+- **Retention:** with 9 older files present, 7 were left, including the new one.
+- **Wrong password:** exit 2, and no file left behind.
+
+### 1. Upgrade the demo to 0.3.0 (workstation)
+
+```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
+helm upgrade demo chart/ -n tenant-demo -f fleet/tenants/demo.yaml
+kubectl -n tenant-demo rollout status deploy/demo --timeout=300s
+kubectl -n tenant-demo get cronjobs                       # demo-cron and demo-db-dump, SUSPEND False
+```
+
+### 2. Run both now (workstation)
+
+```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
+kubectl -n tenant-demo create job demo-cron-manual --from=cronjob/demo-cron
+kubectl -n tenant-demo create job demo-db-dump-manual --from=cronjob/demo-db-dump
+kubectl -n tenant-demo wait --for=condition=complete --timeout=300s \
+  job/demo-cron-manual job/demo-db-dump-manual
+kubectl -n tenant-demo logs job/demo-cron-manual          # cron: done
+kubectl -n tenant-demo logs job/demo-db-dump-manual       # db-dump: /backups/demo-<time>.sql.gz (<n> bytes)
+kubectl -n tenant-demo get pvc demo-backups               # Bound
+```
+
+Run the dump Job the same way before an upgrade that changes the database. Nothing does it automatically. Give each
+manual Job a new name, or delete the old one first.
+
+### 3. Scheduled runs (workstation, 15 minutes later)
+
+```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
+kubectl -n tenant-demo get jobs                           # demo-cron-<number>: Complete
+```
+
+### 4. Restore drill (workstation)
+
+A short-lived pod reads the newest dump from the PVC. The restore goes into a scratch database.
+
+```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
+kubectl -n tenant-demo apply -f - <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dump-reader
+spec:
+  automountServiceAccountToken: false
+  securityContext: {runAsUser: 999, runAsNonRoot: true}
+  containers:
+    - name: reader
+      image: mariadb:10.11.20@sha256:c337adf7a93246ddfda55015e45c8c7a0c7cb04674e4fcde7f8c471dd4f1cf71
+      command: [sleep, "3600"]
+      volumeMounts:
+        - {name: backups, mountPath: /backups, readOnly: true}
+  volumes:
+    - name: backups
+      persistentVolumeClaim: {claimName: demo-backups}
+YAML
+kubectl -n tenant-demo wait --for=condition=ready pod/dump-reader --timeout=60s
+kubectl -n tenant-demo exec dump-reader -- ls -l /backups
+root() { kubectl -n platform exec -i mariadb-0 -- sh -c "MYSQL_PWD=\"\$MARIADB_ROOT_PASSWORD\" mariadb -uroot $1"; }
+echo 'CREATE DATABASE demo_restore' | root
+kubectl -n tenant-demo exec dump-reader -- sh -c 'zcat "$(ls -1 /backups/*.sql.gz | tail -n 1)"' | root demo_restore
+echo 'SHOW TABLES' | root demo_restore | wc -l
+echo 'SHOW TABLES' | root demo | wc -l                    # the same number, unless the site added a table since
+echo 'DROP DATABASE demo_restore' | root
+kubectl -n tenant-demo delete pod dump-reader
+```
+
+First run (2026-12-22):
+
+- **Manual Jobs:** cron took 4 s, and the dump took 8 s (169,546 bytes).
+- **Schedule:** the first scheduled `demo-cron` run completed in 4 s.
+- **Restore drill:** the dump imported without errors, with 34 tables, the same number as the live database.
+
+### Rollback
+
+```sh
+export KUBECONFIG=~/.kube/k3s-homelab.yaml
+helm history demo -n tenant-demo                          # find the last revision on tenant-0.2.0
+helm rollback demo <revision> -n tenant-demo              # removes the CronJobs; the PVC demo-backups stays
+```

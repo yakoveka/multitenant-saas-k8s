@@ -35,8 +35,10 @@ app.kubernetes.io/instance: {{ .Release.Name }}
   mountPath: {{ .Values.webroot.appMountPath }}
 {{- end }}
 {{- range $name, $p := .Values.persistence }}
+{{- if $p.mountPath }}
 - name: {{ $name }}
   mountPath: {{ $p.mountPath }}
+{{- end }}
 {{- end }}
 {{- include "tenant.appConfigMounts" . }}
 {{- with .Values.app.extraVolumeMounts }}
