@@ -1,5 +1,6 @@
 # Local agent context (names private things; never published)
 CLAUDE.local.md
+GEMINI.md
 .claude/settings.local.json
 
 # Cluster access and decrypted secrets
